@@ -1,0 +1,244 @@
+package player
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/wnanbei/kino/internal/library"
+	"github.com/wnanbei/kino/internal/store"
+)
+
+type fakeBackend struct {
+	opened      []OpenRequest
+	playCount   int
+	pauseCount  int
+	stopCount   int
+	seeks       []int64
+	rates       []float64
+	scaleModes  []ScaleMode
+	bgCount     int
+	fgCount     int
+	seekStepSec int
+	bgPlay      bool
+}
+
+func (b *fakeBackend) Open(_ context.Context, req OpenRequest) error {
+	b.opened = append(b.opened, req)
+	return nil
+}
+func (b *fakeBackend) Play(context.Context) error  { b.playCount++; return nil }
+func (b *fakeBackend) Pause(context.Context) error { b.pauseCount++; return nil }
+func (b *fakeBackend) SeekTo(_ context.Context, posMS int64) error {
+	b.seeks = append(b.seeks, posMS)
+	return nil
+}
+func (b *fakeBackend) SetRate(_ context.Context, rate float64) error {
+	b.rates = append(b.rates, rate)
+	return nil
+}
+func (b *fakeBackend) SetScaleMode(_ context.Context, mode ScaleMode) error {
+	b.scaleModes = append(b.scaleModes, mode)
+	return nil
+}
+func (b *fakeBackend) SetSeekStep(_ context.Context, sec int) error {
+	b.seekStepSec = sec
+	return nil
+}
+func (b *fakeBackend) SetBackgroundPlay(_ context.Context, enabled bool) error {
+	b.bgPlay = enabled
+	return nil
+}
+func (b *fakeBackend) OnAppBackground(context.Context) error { b.bgCount++; return nil }
+func (b *fakeBackend) OnAppForeground(context.Context) error { b.fgCount++; return nil }
+func (b *fakeBackend) Stop(context.Context) error            { b.stopCount++; return nil }
+
+type fakeWinCtrl struct {
+	orientations []OrientationMode
+	keepOn       []bool
+	immersive    []bool
+}
+
+func (w *fakeWinCtrl) SetOrientation(_ context.Context, m OrientationMode) error {
+	w.orientations = append(w.orientations, m)
+	return nil
+}
+func (w *fakeWinCtrl) SetKeepScreenOn(_ context.Context, on bool) error {
+	w.keepOn = append(w.keepOn, on)
+	return nil
+}
+func (w *fakeWinCtrl) SetImmersive(_ context.Context, on bool) error {
+	w.immersive = append(w.immersive, on)
+	return nil
+}
+
+func TestControllerResumeThresholdsAndClamping(t *testing.T) {
+	ctx := context.Background()
+	repo := store.NewMemoryStore()
+	be := &fakeBackend{}
+	wc := &fakeWinCtrl{}
+	ctrl := NewController(repo, be, wc)
+
+	v1 := library.VideoItem{Video: store.Video{ContentURI: "u1", Title: "one.mp4", DurationMS: 60000}}
+	v2 := library.VideoItem{Video: store.Video{ContentURI: "u2", Title: "two.mp4", DurationMS: 60000}}
+	v3 := library.VideoItem{Video: store.Video{ContentURI: "u3", Title: "three.mp4", DurationMS: 60000}}
+
+	// Stored positions: v1 mid-video (20s), v2 near start (<5s), v3 near end (<5s left).
+	_ = repo.UpsertPlaybackState(ctx, store.PlaybackState{ContentURI: "u1", PositionMS: 20000, DurationMS: 60000})
+	_ = repo.UpsertPlaybackState(ctx, store.PlaybackState{ContentURI: "u2", PositionMS: 3000, DurationMS: 60000})
+	_ = repo.UpsertPlaybackState(ctx, store.PlaybackState{ContentURI: "u3", PositionMS: 57000, DurationMS: 60000})
+
+	_ = ctrl.Open(ctx, v1, []library.VideoItem{v1, v2, v3})
+	if be.opened[0].StartPosMS != 20000 {
+		t.Fatalf("v1 should resume at 20000ms, got %d", be.opened[0].StartPosMS)
+	}
+
+	// Clamp relative seek at upper bound 60000 and lower bound 0.
+	ctrl.HandleBackendState(ctx, BackendState{Ready: true, Playing: true, PositionMS: 55000, DurationMS: 60000})
+	_ = ctrl.SeekRelative(ctx, 10)
+	if be.seeks[len(be.seeks)-1] != 60000 {
+		t.Fatalf("expected seek clamped to 60000, got %d", be.seeks[len(be.seeks)-1])
+	}
+	_ = ctrl.SeekRelative(ctx, -120)
+	if be.seeks[len(be.seeks)-1] != 0 {
+		t.Fatalf("expected seek clamped to 0, got %d", be.seeks[len(be.seeks)-1])
+	}
+
+	_ = ctrl.Open(ctx, v2, []library.VideoItem{v1, v2, v3})
+	if be.opened[1].StartPosMS != 0 {
+		t.Fatalf("v2 (<5s) should start at 0, got %d", be.opened[1].StartPosMS)
+	}
+
+	_ = ctrl.Open(ctx, v3, []library.VideoItem{v1, v2, v3})
+	if be.opened[2].StartPosMS != 0 {
+		t.Fatalf("v3 (<5s remaining) should start at 0, got %d", be.opened[2].StartPosMS)
+	}
+}
+
+func TestControllerBackgroundAndEndBehaviors(t *testing.T) {
+	ctx := context.Background()
+	repo := store.NewMemoryStore()
+	be := &fakeBackend{}
+	wc := &fakeWinCtrl{}
+	ctrl := NewController(repo, be, wc)
+	now := time.Unix(2000, 0)
+	ctrl.now = func() time.Time { return now }
+
+	v1 := library.VideoItem{Video: store.Video{ContentURI: "u1", Title: "ep1.mp4", DurationMS: 40000}}
+	v2 := library.VideoItem{Video: store.Video{ContentURI: "u2", Title: "ep2.mp4", DurationMS: 50000}}
+
+	_ = ctrl.Open(ctx, v1, []library.VideoItem{v1, v2})
+	ctrl.HandleBackendState(ctx, BackendState{Ready: true, Playing: true, PositionMS: 12000, DurationMS: 40000})
+
+	// BackgroundPlay enabled -> OnAppBackground called instead of Pause.
+	ctrl.HandleSuspend(ctx)
+	if be.bgCount != 1 || be.pauseCount != 0 {
+		t.Fatalf("expected OnAppBackground once without Pause, got bg=%d pause=%d", be.bgCount, be.pauseCount)
+	}
+	ctrl.HandleResume(ctx, true)
+	if be.fgCount != 1 {
+		t.Fatalf("expected OnAppForeground once, got %d", be.fgCount)
+	}
+
+	// BackgroundPlay disabled -> Suspend pauses playback.
+	prefs := store.DefaultPreferences()
+	prefs.BackgroundPlay = false
+	prefs.EndBehavior = store.EndBehaviorNext
+	ctrl.SetPreferences(ctx, prefs)
+	ctrl.HandleSuspend(ctx)
+	if be.pauseCount != 1 {
+		t.Fatalf("expected Pause when background play disabled, got %d", be.pauseCount)
+	}
+
+	// Remote fastForward uses configured SeekStepSec (10s).
+	ctrl.HandleBackendState(ctx, BackendState{Ready: true, Playing: true, PositionMS: 15000, DurationMS: 40000})
+	ctrl.HandleRemoteCommand(ctx, RemoteFastForward, 0)
+	if len(be.seeks) == 0 || be.seeks[len(be.seeks)-1] != 25000 {
+		t.Fatalf("expected remote fastForward to 25000ms, got %+v", be.seeks)
+	}
+
+	// EndBehaviorNext advances automatically to v2.
+	ctrl.HandleBackendState(ctx, BackendState{Ready: true, Playing: false, Ended: true, PositionMS: 40000, DurationMS: 40000})
+	if len(be.opened) != 2 || be.opened[1].ContentURI != "u2" {
+		t.Fatalf("expected auto-advance to u2, got %+v", be.opened)
+	}
+
+	// Verify debounced progress saved.
+	states, _ := repo.GetPlaybackStates(ctx)
+	if !states["u1"].Completed {
+		t.Fatalf("expected u1 marked completed, got %+v", states["u1"])
+	}
+}
+
+func TestControllerPlaybackModesAndShuffle(t *testing.T) {
+	ctx := context.Background()
+	repo := store.NewMemoryStore()
+	be := &fakeBackend{}
+	ctrl := NewController(repo, be, nil)
+	ctrl.randIntn = func(n int) int { return 0 } // Always pick the first unvisited candidate deterministically.
+
+	v1 := library.VideoItem{Video: store.Video{ContentURI: "u1", Title: "one.mp4", DurationMS: 30000}}
+	v2 := library.VideoItem{Video: store.Video{ContentURI: "u2", Title: "two.mp4", DurationMS: 30000}}
+	v3 := library.VideoItem{Video: store.Video{ContentURI: "u3", Title: "three.mp4", DurationMS: 30000}}
+	queue := []library.VideoItem{v1, v2, v3}
+
+	// Open last item and switch to EndBehaviorShuffle.
+	_ = ctrl.Open(ctx, v3, queue)
+	if err := ctrl.SetPlaybackMode(ctx, store.EndBehaviorShuffle); err != nil {
+		t.Fatalf("SetPlaybackMode shuffle: %v", err)
+	}
+	saved, err := repo.GetPreferences(ctx)
+	if err != nil || saved.EndBehavior != store.EndBehaviorShuffle {
+		t.Fatalf("expected shuffle persisted, got %+v, err=%v", saved, err)
+	}
+	if !ctrl.HasNext() {
+		t.Fatalf("expected HasNext=true on last item when shuffle active with >1 item")
+	}
+
+	// Cycle through unvisited candidates from index 2 (u3) -> u1 -> u2 -> (cycle reset) -> u1.
+	ctrl.HandleBackendState(ctx, BackendState{Ready: true, Playing: false, Ended: true, PositionMS: 30000, DurationMS: 30000})
+	if got := be.opened[len(be.opened)-1].ContentURI; got != "u1" {
+		t.Fatalf("first shuffle step: got %s, want u1", got)
+	}
+	ctrl.HandleBackendState(ctx, BackendState{Ready: true, Playing: false, Ended: true, PositionMS: 30000, DurationMS: 30000})
+	if got := be.opened[len(be.opened)-1].ContentURI; got != "u2" {
+		t.Fatalf("second shuffle step: got %s, want u2", got)
+	}
+	ctrl.HandleBackendState(ctx, BackendState{Ready: true, Playing: false, Ended: true, PositionMS: 30000, DurationMS: 30000})
+	if got := be.opened[len(be.opened)-1].ContentURI; got != "u1" {
+		t.Fatalf("after full cycle shuffle should skip current u2 and pick u1, got %s", got)
+	}
+
+	// Prev walks back through shuffle history: u1 -> u2 -> u1.
+	_ = ctrl.Prev(ctx)
+	if got := ctrl.Snapshot().Item.ContentURI; got != "u2" {
+		t.Fatalf("shuffle prev 1: got %s, want u2", got)
+	}
+	_ = ctrl.Prev(ctx)
+	if got := ctrl.Snapshot().Item.ContentURI; got != "u1" {
+		t.Fatalf("shuffle prev 2: got %s, want u1", got)
+	}
+
+	// EndBehaviorLoop seeks to 0 and replays without opening a new item.
+	openedBefore := len(be.opened)
+	seeksBefore := len(be.seeks)
+	playsBefore := be.playCount
+	_ = ctrl.SetPlaybackMode(ctx, store.EndBehaviorLoop)
+	ctrl.HandleBackendState(ctx, BackendState{Ready: true, Playing: false, Ended: true, PositionMS: 30000, DurationMS: 30000})
+	if len(be.opened) != openedBefore {
+		t.Fatalf("loop should not open new item")
+	}
+	if len(be.seeks) != seeksBefore+1 || be.seeks[len(be.seeks)-1] != 0 || be.playCount != playsBefore+1 {
+		t.Fatalf("loop expected SeekTo(0) + Play(), seeks=%v plays=%d", be.seeks, be.playCount)
+	}
+
+	// EndBehaviorStop neither replays nor advances on end.
+	_ = ctrl.SetPlaybackMode(ctx, store.EndBehaviorStop)
+	seeksBefore = len(be.seeks)
+	playsBefore = be.playCount
+	openedBefore = len(be.opened)
+	ctrl.HandleBackendState(ctx, BackendState{Ready: true, Playing: false, Ended: true, PositionMS: 30000, DurationMS: 30000})
+	if len(be.opened) != openedBefore || len(be.seeks) != seeksBefore || be.playCount != playsBefore {
+		t.Fatalf("stop expected no seek/play/open on end")
+	}
+}

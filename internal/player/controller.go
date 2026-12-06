@@ -1,0 +1,753 @@
+package player
+
+import (
+	"context"
+	"fmt"
+	"math/rand/v2"
+	"sync"
+	"time"
+
+	"github.com/wnanbei/kino/internal/library"
+	"github.com/wnanbei/kino/internal/store"
+)
+
+const (
+	resumeThresholdMS = int64(5000)
+	saveDebounce      = 3 * time.Second
+)
+
+// ScaleMode controls video framing inside the player viewport.
+type ScaleMode string
+
+const (
+	ScaleContain ScaleMode = "contain"
+	ScaleCover   ScaleMode = "cover"
+)
+
+// OrientationMode controls requested Android screen orientation while playing.
+type OrientationMode string
+
+const (
+	OrientationAuto      OrientationMode = "auto"
+	OrientationLandscape OrientationMode = "landscape"
+	OrientationPortrait  OrientationMode = "portrait"
+)
+
+// RemoteCommand identifies media actions arriving from lockscreen / notification / headset.
+type RemoteCommand string
+
+const (
+	RemotePlay        RemoteCommand = "play"
+	RemotePause       RemoteCommand = "pause"
+	RemoteToggle      RemoteCommand = "toggle"
+	RemoteSeek        RemoteCommand = "seek"
+	RemoteRewind      RemoteCommand = "rewind"
+	RemoteFastForward RemoteCommand = "fastForward"
+	RemoteNext        RemoteCommand = "next"
+	RemotePrev        RemoteCommand = "prev"
+	RemoteStop        RemoteCommand = "stop"
+)
+
+// OpenRequest describes everything the native playback engine needs to start a video.
+type OpenRequest struct {
+	ContentURI     string
+	Title          string
+	SourceName     string
+	ThumbPath      string
+	StartPosMS     int64
+	Rate           float64
+	AutoPlay       bool
+	HasNext        bool
+	HasPrev        bool
+	ScaleMode      ScaleMode
+	SeekStepSec    int
+	BackgroundPlay bool
+}
+
+// BackendState represents the live playback snapshot emitted by the engine.
+type BackendState struct {
+	Ready      bool
+	Playing    bool
+	Ended      bool
+	PositionMS int64
+	DurationMS int64
+	Width      int
+	Height     int
+	Rate       float64
+	Error      string
+}
+
+// Backend abstracts the platform video playback engine (Media3 on Android, stub on desktop).
+type Backend interface {
+	Open(ctx context.Context, req OpenRequest) error
+	Play(ctx context.Context) error
+	Pause(ctx context.Context) error
+	SeekTo(ctx context.Context, posMS int64) error
+	SetRate(ctx context.Context, rate float64) error
+	SetScaleMode(ctx context.Context, mode ScaleMode) error
+	SetSeekStep(ctx context.Context, sec int) error
+	SetBackgroundPlay(ctx context.Context, enabled bool) error
+	OnAppBackground(ctx context.Context) error
+	OnAppForeground(ctx context.Context) error
+	Stop(ctx context.Context) error
+}
+
+// WindowControl manages Android activity orientation, keep-screen-on, and immersive bars.
+type WindowControl interface {
+	SetOrientation(ctx context.Context, mode OrientationMode) error
+	SetKeepScreenOn(ctx context.Context, on bool) error
+	SetImmersive(ctx context.Context, on bool) error
+}
+
+// Controller coordinates playback state, queue navigation, resume persistence, and lifecycle.
+type Controller struct {
+	mu             sync.Mutex
+	repo           store.Repository
+	backend        Backend
+	winCtrl        WindowControl
+	now            func() time.Time
+	randIntn       func(int) int
+	sourceNames    map[string]string
+	prefs          store.Preferences
+	queue          []library.VideoItem
+	queueIdx       int
+	shuffleHistory []int
+	shufflePos     int
+	shuffleVisited map[int]bool
+	item           library.VideoItem
+	state          BackendState
+	scaleMode      ScaleMode
+	orientation    OrientationMode
+	active         bool
+	inBackground   bool
+	endedHandled   bool
+	lastSaveAt     time.Time
+}
+
+// NewController creates a playback Controller.
+func NewController(repo store.Repository, backend Backend, winCtrl WindowControl) *Controller {
+	return &Controller{
+		repo:        repo,
+		backend:     backend,
+		winCtrl:     winCtrl,
+		now:         time.Now,
+		randIntn:    rand.IntN,
+		sourceNames: make(map[string]string),
+		prefs:       store.DefaultPreferences(),
+		scaleMode:   ScaleContain,
+		orientation: OrientationAuto,
+	}
+}
+
+// SetPreferences updates cached preferences and forwards live changes to the backend.
+func (c *Controller) SetPreferences(ctx context.Context, prefs store.Preferences) {
+	c.mu.Lock()
+	c.prefs = prefs
+	active := c.active
+	c.mu.Unlock()
+	if active && c.backend != nil {
+		_ = c.backend.SetSeekStep(ctx, prefs.SeekStepSec)
+		_ = c.backend.SetBackgroundPlay(ctx, prefs.BackgroundPlay)
+	}
+}
+
+// SetPlaybackMode changes and persists the playback progression mode (next/loop/shuffle/stop).
+func (c *Controller) SetPlaybackMode(ctx context.Context, mode store.EndBehavior) error {
+	switch mode {
+	case store.EndBehaviorStop, store.EndBehaviorNext, store.EndBehaviorLoop, store.EndBehaviorShuffle:
+	default:
+		return fmt.Errorf("invalid playback mode: %q", mode)
+	}
+
+	c.mu.Lock()
+	c.prefs.EndBehavior = mode
+	if mode == store.EndBehaviorShuffle && c.active && len(c.queue) > 0 {
+		c.shuffleHistory = []int{c.queueIdx}
+		c.shufflePos = 0
+		c.shuffleVisited = map[int]bool{c.queueIdx: true}
+	}
+	prefs := c.prefs
+	c.mu.Unlock()
+
+	if c.repo != nil {
+		return c.repo.SavePreferences(ctx, prefs)
+	}
+	return nil
+}
+
+// SetSources indexes source IDs to display names for MediaSession metadata.
+func (c *Controller) SetSources(sources []store.Source) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	clear(c.sourceNames)
+	for _, s := range sources {
+		c.sourceNames[s.ID] = s.DisplayName
+	}
+}
+
+// Open starts playback of item within queue, restoring saved resume position when eligible.
+func (c *Controller) Open(ctx context.Context, item library.VideoItem, queue []library.VideoItem) error {
+	if c.repo != nil {
+		if prefs, err := c.repo.GetPreferences(ctx); err == nil {
+			c.mu.Lock()
+			c.prefs = prefs
+			c.mu.Unlock()
+		}
+	}
+
+	c.mu.Lock()
+	if len(queue) == 0 {
+		queue = []library.VideoItem{item}
+	}
+	idx := 0
+	for i, q := range queue {
+		if q.ContentURI == item.ContentURI {
+			idx = i
+			break
+		}
+	}
+	c.queue = append([]library.VideoItem(nil), queue...)
+	c.shuffleHistory = []int{idx}
+	c.shufflePos = 0
+	c.shuffleVisited = map[int]bool{idx: true}
+	c.mu.Unlock()
+
+	return c.openAtIndex(ctx, idx)
+}
+
+func (c *Controller) openAtIndex(ctx context.Context, idx int) error {
+	c.mu.Lock()
+	if idx < 0 || idx >= len(c.queue) {
+		c.mu.Unlock()
+		return nil
+	}
+	item := c.queue[idx]
+	c.mu.Unlock()
+
+	var startPosMS int64
+	if c.repo != nil {
+		if states, err := c.repo.GetPlaybackStates(ctx); err == nil {
+			if st, ok := states[item.ContentURI]; ok && !st.Completed && st.PositionMS >= resumeThresholdMS {
+				dur := st.DurationMS
+				if dur <= 0 {
+					dur = item.DurationMS
+				}
+				if dur <= 0 || dur-st.PositionMS >= resumeThresholdMS {
+					startPosMS = st.PositionMS
+				}
+			}
+		}
+	}
+
+	c.mu.Lock()
+	if idx < 0 || idx >= len(c.queue) {
+		c.mu.Unlock()
+		return nil
+	}
+	c.queueIdx = idx
+	c.item = item
+	c.active = true
+	c.endedHandled = false
+	c.state = BackendState{
+		PositionMS: startPosMS,
+		DurationMS: item.DurationMS,
+		Rate:       c.prefs.DefaultRate,
+	}
+	sourceName := c.sourceNames[item.SourceID]
+	req := OpenRequest{
+		ContentURI:     item.ContentURI,
+		Title:          item.Title,
+		SourceName:     sourceName,
+		ThumbPath:      item.ThumbPath,
+		StartPosMS:     startPosMS,
+		Rate:           c.prefs.DefaultRate,
+		AutoPlay:       true,
+		HasNext:        c.hasNextLocked(),
+		HasPrev:        c.hasPrevLocked(),
+		ScaleMode:      c.scaleMode,
+		SeekStepSec:    c.prefs.SeekStepSec,
+		BackgroundPlay: c.prefs.BackgroundPlay,
+	}
+	c.mu.Unlock()
+
+	if c.winCtrl != nil {
+		_ = c.winCtrl.SetKeepScreenOn(ctx, true)
+	}
+	if c.backend != nil {
+		return c.backend.Open(ctx, req)
+	}
+	return nil
+}
+
+// Play resumes playback.
+func (c *Controller) Play(ctx context.Context) error {
+	c.mu.Lock()
+	c.endedHandled = false
+	inBg := c.inBackground
+	c.mu.Unlock()
+	if !inBg && c.winCtrl != nil {
+		_ = c.winCtrl.SetKeepScreenOn(ctx, true)
+	}
+	if c.backend != nil {
+		return c.backend.Play(ctx)
+	}
+	return nil
+}
+
+// Pause pauses playback and flushes the current resume position immediately.
+func (c *Controller) Pause(ctx context.Context) error {
+	c.saveProgress(ctx, true)
+	if c.winCtrl != nil {
+		_ = c.winCtrl.SetKeepScreenOn(ctx, false)
+	}
+	if c.backend != nil {
+		return c.backend.Pause(ctx)
+	}
+	return nil
+}
+
+// TogglePlayPause toggles between playing and paused states.
+func (c *Controller) TogglePlayPause(ctx context.Context) error {
+	c.mu.Lock()
+	playing := c.state.Playing
+	ended := c.state.Ended
+	dur := c.state.DurationMS
+	c.mu.Unlock()
+
+	if playing {
+		return c.Pause(ctx)
+	}
+	if ended && dur > 0 {
+		if err := c.SeekTo(ctx, 0); err != nil {
+			return err
+		}
+	}
+	return c.Play(ctx)
+}
+
+// SeekTo jumps to an absolute clamped position in milliseconds and saves progress.
+func (c *Controller) SeekTo(ctx context.Context, posMS int64) error {
+	c.mu.Lock()
+	if !c.active {
+		c.mu.Unlock()
+		return nil
+	}
+	dur := c.state.DurationMS
+	if posMS < 0 {
+		posMS = 0
+	}
+	if dur > 0 && posMS > dur {
+		posMS = dur
+	}
+	c.state.PositionMS = posMS
+	c.state.Ended = false
+	c.endedHandled = false
+	c.mu.Unlock()
+
+	c.saveProgress(ctx, true)
+	if c.backend != nil {
+		return c.backend.SeekTo(ctx, posMS)
+	}
+	return nil
+}
+
+// SeekRelative jumps by deltaSec seconds from current position, clamped to [0, duration].
+func (c *Controller) SeekRelative(ctx context.Context, deltaSec int) error {
+	c.mu.Lock()
+	if !c.active {
+		c.mu.Unlock()
+		return nil
+	}
+	target := c.state.PositionMS + int64(deltaSec)*1000
+	c.mu.Unlock()
+	return c.SeekTo(ctx, target)
+}
+
+// SetRate changes playback speed.
+func (c *Controller) SetRate(ctx context.Context, rate float64) error {
+	if rate <= 0 {
+		rate = 1.0
+	}
+	c.mu.Lock()
+	c.state.Rate = rate
+	c.prefs.DefaultRate = rate
+	c.mu.Unlock()
+	if c.backend != nil {
+		return c.backend.SetRate(ctx, rate)
+	}
+	return nil
+}
+
+// ToggleScaleMode cycles between Contain and Cover video framing.
+func (c *Controller) ToggleScaleMode(ctx context.Context) ScaleMode {
+	c.mu.Lock()
+	if c.scaleMode == ScaleContain {
+		c.scaleMode = ScaleCover
+	} else {
+		c.scaleMode = ScaleContain
+	}
+	mode := c.scaleMode
+	c.mu.Unlock()
+	if c.backend != nil {
+		_ = c.backend.SetScaleMode(ctx, mode)
+	}
+	return mode
+}
+
+// ToggleOrientation toggles between Landscape and Portrait (starting from Auto -> Landscape).
+func (c *Controller) ToggleOrientation(ctx context.Context) OrientationMode {
+	c.mu.Lock()
+	switch c.orientation {
+	case OrientationLandscape:
+		c.orientation = OrientationPortrait
+	default:
+		c.orientation = OrientationLandscape
+	}
+	mode := c.orientation
+	c.mu.Unlock()
+	if c.winCtrl != nil {
+		_ = c.winCtrl.SetOrientation(ctx, mode)
+	}
+	return mode
+}
+
+// ResetOrientation restores OrientationAuto (e.g. when returning to the library).
+func (c *Controller) ResetOrientation(ctx context.Context) {
+	c.mu.Lock()
+	c.orientation = OrientationAuto
+	c.mu.Unlock()
+	if c.winCtrl != nil {
+		_ = c.winCtrl.SetOrientation(ctx, OrientationAuto)
+	}
+}
+
+func (c *Controller) hasNextLocked() bool {
+	if !c.active || len(c.queue) == 0 {
+		return false
+	}
+	if c.prefs.EndBehavior == store.EndBehaviorShuffle {
+		return len(c.queue) > 1
+	}
+	return c.queueIdx < len(c.queue)-1
+}
+
+func (c *Controller) hasPrevLocked() bool {
+	if !c.active || len(c.queue) == 0 {
+		return false
+	}
+	if c.prefs.EndBehavior == store.EndBehaviorShuffle {
+		return c.shufflePos > 0 || c.queueIdx > 0
+	}
+	return c.queueIdx > 0
+}
+
+func (c *Controller) pickShuffleNextLocked() int {
+	if len(c.queue) <= 1 {
+		return c.queueIdx
+	}
+	if c.shuffleVisited == nil {
+		c.shuffleVisited = map[int]bool{c.queueIdx: true}
+	}
+	buildCandidates := func() []int {
+		out := make([]int, 0, len(c.queue)-1)
+		for i := range c.queue {
+			if i == c.queueIdx || c.shuffleVisited[i] {
+				continue
+			}
+			out = append(out, i)
+		}
+		return out
+	}
+	candidates := buildCandidates()
+	if len(candidates) == 0 {
+		c.shuffleVisited = map[int]bool{c.queueIdx: true}
+		candidates = buildCandidates()
+	}
+	rng := c.randIntn
+	if rng == nil {
+		rng = rand.IntN
+	}
+	nextIdx := candidates[rng(len(candidates))]
+	c.shuffleVisited[nextIdx] = true
+	c.shuffleHistory = append(c.shuffleHistory, nextIdx)
+	c.shufflePos = len(c.shuffleHistory) - 1
+	return nextIdx
+}
+
+// HasNext reports whether there is a subsequent item in the queue.
+func (c *Controller) HasNext() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.hasNextLocked()
+}
+
+// HasPrev reports whether there is a previous item in the queue.
+func (c *Controller) HasPrev() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.hasPrevLocked()
+}
+
+// Next switches to the next video in the queue (or picks the next shuffled video).
+func (c *Controller) Next(ctx context.Context) error {
+	c.mu.Lock()
+	if !c.active || len(c.queue) == 0 {
+		c.mu.Unlock()
+		return nil
+	}
+	var targetIdx int
+	if c.prefs.EndBehavior == store.EndBehaviorShuffle {
+		if len(c.queue) <= 1 {
+			c.mu.Unlock()
+			return nil
+		}
+		if c.shufflePos < len(c.shuffleHistory)-1 {
+			c.shufflePos++
+			targetIdx = c.shuffleHistory[c.shufflePos]
+		} else {
+			targetIdx = c.pickShuffleNextLocked()
+		}
+	} else {
+		if c.queueIdx >= len(c.queue)-1 {
+			c.mu.Unlock()
+			return nil
+		}
+		targetIdx = c.queueIdx + 1
+	}
+	c.mu.Unlock()
+
+	c.saveProgress(ctx, true)
+	return c.openAtIndex(ctx, targetIdx)
+}
+
+// Prev switches to the previous video in the queue or shuffle history.
+func (c *Controller) Prev(ctx context.Context) error {
+	c.mu.Lock()
+	if !c.active || len(c.queue) == 0 {
+		c.mu.Unlock()
+		return nil
+	}
+	var targetIdx int
+	if c.prefs.EndBehavior == store.EndBehaviorShuffle {
+		switch {
+		case c.shufflePos > 0:
+			c.shufflePos--
+			targetIdx = c.shuffleHistory[c.shufflePos]
+		case c.queueIdx > 0:
+			targetIdx = c.queueIdx - 1
+		default:
+			c.mu.Unlock()
+			return nil
+		}
+	} else {
+		if c.queueIdx <= 0 {
+			c.mu.Unlock()
+			return nil
+		}
+		targetIdx = c.queueIdx - 1
+	}
+	c.mu.Unlock()
+
+	c.saveProgress(ctx, true)
+	return c.openAtIndex(ctx, targetIdx)
+}
+
+// Stop flushes progress, clears active playback state, and stops the backend service.
+func (c *Controller) Stop(ctx context.Context) error {
+	c.saveProgress(ctx, true)
+	c.mu.Lock()
+	c.active = false
+	c.state = BackendState{}
+	c.mu.Unlock()
+	if c.winCtrl != nil {
+		_ = c.winCtrl.SetKeepScreenOn(ctx, false)
+	}
+	if c.backend != nil {
+		return c.backend.Stop(ctx)
+	}
+	return nil
+}
+
+// HandleBackendState updates live state, debounces resume persistence, and handles end behavior.
+func (c *Controller) HandleBackendState(ctx context.Context, st BackendState) {
+	c.mu.Lock()
+	if !c.active {
+		c.mu.Unlock()
+		return
+	}
+	wasPlaying := c.state.Playing
+	c.state = st
+	if st.DurationMS > 0 && c.item.DurationMS == 0 {
+		c.item.DurationMS = st.DurationMS
+	}
+	inBg := c.inBackground
+	endedNow := st.Ended && !c.endedHandled
+	if endedNow {
+		c.endedHandled = true
+	}
+	endBehavior := c.prefs.EndBehavior
+	hasNext := c.hasNextLocked()
+	queueLen := len(c.queue)
+	c.mu.Unlock()
+
+	if c.winCtrl != nil && !inBg && wasPlaying != st.Playing {
+		_ = c.winCtrl.SetKeepScreenOn(ctx, st.Playing)
+	}
+
+	c.saveProgress(ctx, endedNow || (!st.Playing && wasPlaying))
+
+	if endedNow {
+		switch endBehavior {
+		case store.EndBehaviorLoop:
+			_ = c.SeekTo(ctx, 0)
+			_ = c.Play(ctx)
+		case store.EndBehaviorNext:
+			if hasNext {
+				_ = c.Next(ctx)
+			}
+		case store.EndBehaviorShuffle:
+			if queueLen > 1 {
+				_ = c.Next(ctx)
+			}
+		case store.EndBehaviorStop:
+		}
+	}
+}
+
+// HandleRemoteCommand executes commands sent from Android's MediaSession notification or headset.
+func (c *Controller) HandleRemoteCommand(ctx context.Context, cmd RemoteCommand, posMS int64) {
+	c.mu.Lock()
+	step := c.prefs.SeekStepSec
+	active := c.active
+	c.mu.Unlock()
+	if !active {
+		return
+	}
+	switch cmd {
+	case RemotePlay:
+		_ = c.Play(ctx)
+	case RemotePause:
+		_ = c.Pause(ctx)
+	case RemoteToggle:
+		_ = c.TogglePlayPause(ctx)
+	case RemoteSeek:
+		_ = c.SeekTo(ctx, posMS)
+	case RemoteRewind:
+		_ = c.SeekRelative(ctx, -step)
+	case RemoteFastForward:
+		_ = c.SeekRelative(ctx, step)
+	case RemoteNext:
+		_ = c.Next(ctx)
+	case RemotePrev:
+		_ = c.Prev(ctx)
+	case RemoteStop:
+		_ = c.Stop(ctx)
+	}
+}
+
+// HandleSuspend flushes resume position and detaches video surface or pauses per BackgroundPlay.
+func (c *Controller) HandleSuspend(ctx context.Context) {
+	c.saveProgress(ctx, true)
+	c.mu.Lock()
+	c.inBackground = true
+	active := c.active
+	playing := c.state.Playing
+	bgPlay := c.prefs.BackgroundPlay
+	c.mu.Unlock()
+
+	if c.winCtrl != nil {
+		_ = c.winCtrl.SetKeepScreenOn(ctx, false)
+	}
+	if !active || c.backend == nil {
+		return
+	}
+	if playing && bgPlay {
+		_ = c.backend.OnAppBackground(ctx)
+	} else if playing {
+		_ = c.backend.Pause(ctx)
+	}
+}
+
+// HandleResume re-attaches the video surface seamlessly when returning to the foreground.
+func (c *Controller) HandleResume(ctx context.Context, onPlayerScreen bool) {
+	c.mu.Lock()
+	c.inBackground = false
+	active := c.active
+	playing := c.state.Playing
+	c.mu.Unlock()
+
+	if !active {
+		return
+	}
+	if c.backend != nil {
+		_ = c.backend.OnAppForeground(ctx)
+	}
+	if onPlayerScreen && playing && c.winCtrl != nil {
+		_ = c.winCtrl.SetKeepScreenOn(ctx, true)
+	}
+}
+
+// Snapshot returns an immutable view of the active playback item and state for UI rendering.
+type Snapshot struct {
+	Active      bool
+	Item        library.VideoItem
+	State       BackendState
+	ScaleMode   ScaleMode
+	Orientation OrientationMode
+	HasNext     bool
+	HasPrev     bool
+	Preferences store.Preferences
+}
+
+// Snapshot reads the current controller snapshot thread-safely.
+func (c *Controller) Snapshot() Snapshot {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return Snapshot{
+		Active:      c.active,
+		Item:        c.item,
+		State:       c.state,
+		ScaleMode:   c.scaleMode,
+		Orientation: c.orientation,
+		HasNext:     c.hasNextLocked(),
+		HasPrev:     c.hasPrevLocked(),
+		Preferences: c.prefs,
+	}
+}
+
+func (c *Controller) saveProgress(ctx context.Context, force bool) {
+	if c.repo == nil {
+		return
+	}
+	c.mu.Lock()
+	if !c.active || c.item.ContentURI == "" {
+		c.mu.Unlock()
+		return
+	}
+	now := c.now()
+	if !force && !c.lastSaveAt.IsZero() && now.Sub(c.lastSaveAt) < saveDebounce {
+		c.mu.Unlock()
+		return
+	}
+	uri := c.item.ContentURI
+	pos := c.state.PositionMS
+	dur := c.state.DurationMS
+	if dur <= 0 {
+		dur = c.item.DurationMS
+	}
+	completed := c.state.Ended || (dur > 0 && dur-pos < resumeThresholdMS)
+	if pos < resumeThresholdMS && !completed {
+		// Still near start: record 0 unless completed.
+		pos = 0
+	}
+	c.lastSaveAt = now
+	c.mu.Unlock()
+
+	_ = c.repo.UpsertPlaybackState(ctx, store.PlaybackState{
+		ContentURI:   uri,
+		PositionMS:   pos,
+		DurationMS:   dur,
+		LastPlayedAt: now.UnixMilli(),
+		Completed:    completed,
+	})
+}

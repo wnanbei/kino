@@ -1,0 +1,21 @@
+{
+  "mobile": {
+    "id": "androidplayback",
+    "android": {
+      "sources": ["android/*.kt"],
+      "class": "AndroidPlaybackPlugin",
+      "permissions": [
+        "FOREGROUND_SERVICE",
+        "FOREGROUND_SERVICE_MEDIA_PLAYBACK",
+        "WAKE_LOCK"
+      ],
+      "dependencies": [
+        "androidx.media3:media3-exoplayer:1.8.0",
+        "androidx.media3:media3-session:1.8.0"
+      ],
+      "application": [
+        "<service android:name=\"dev.mygo.KinoPlaybackService\" android:exported=\"true\" android:foregroundServiceType=\"mediaPlayback\"><intent-filter><action android:name=\"androidx.media3.session.MediaSessionService\" /></intent-filter></service>"
+      ]
+    }
+  }
+}

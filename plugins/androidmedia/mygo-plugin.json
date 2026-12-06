@@ -1,0 +1,14 @@
+{
+  "mobile": {
+    "id": "androidmedia",
+    "android": {
+      "sources": ["android/*.kt"],
+      "class": "AndroidMediaPlugin",
+      "permissions": [
+        "READ_MEDIA_VIDEO",
+        "READ_MEDIA_VISUAL_USER_SELECTED",
+        "READ_EXTERNAL_STORAGE"
+      ]
+    }
+  }
+}

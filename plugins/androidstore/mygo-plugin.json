@@ -1,0 +1,9 @@
+{
+  "mobile": {
+    "id": "androidstore",
+    "android": {
+      "sources": ["android/*.kt"],
+      "class": "AndroidStorePlugin"
+    }
+  }
+}

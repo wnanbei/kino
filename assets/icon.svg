@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="50%" r="65%">
+      <stop offset="0%" stop-color="#1D1D24"/>
+      <stop offset="100%" stop-color="#0D0D10"/>
+    </radialGradient>
+    <linearGradient id="frameBody" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2A2A35"/>
+      <stop offset="100%" stop-color="#191920"/>
+    </linearGradient>
+    <linearGradient id="frameRim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#525264"/>
+      <stop offset="100%" stop-color="#2D2D38"/>
+    </linearGradient>
+    <linearGradient id="playFill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#E4E4EC"/>
+    </linearGradient>
+    <linearGradient id="amberBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#D97706"/>
+      <stop offset="100%" stop-color="#FBBF24"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" rx="220" fill="url(#bg)"/>
+  <g transform="translate(512 512) scale(1.24) translate(-512 -512)">
+    <rect x="272" y="330" width="480" height="364" rx="64" fill="url(#frameBody)" stroke="url(#frameRim)" stroke-width="4"/>
+    <path d="M460 422 L592 496 L460 570 Z" fill="url(#playFill)" stroke="url(#playFill)" stroke-width="24" stroke-linejoin="round"/>
+    <rect x="382" y="619" width="260" height="10" rx="5" fill="#FFFFFF" fill-opacity="0.16"/>
+    <rect x="382" y="619" width="154" height="10" rx="5" fill="url(#amberBar)"/>
+    <circle cx="536" cy="624" r="9" fill="#FEF3C7"/>
+  </g>
+</svg>

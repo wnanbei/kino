@@ -1,0 +1,479 @@
+package player
+
+import (
+	"context"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+
+	"github.com/wnanbei/kino/internal/library"
+	"github.com/wnanbei/kino/internal/player"
+	"github.com/wnanbei/kino/internal/store"
+)
+
+type stubBackend struct {
+	mu      sync.Mutex
+	opens   []player.OpenRequest
+	seeks   []int64
+	plays   int
+	pauses  int
+	rates   []float64
+	scales  []player.ScaleMode
+	stopped int
+}
+
+func (b *stubBackend) Open(_ context.Context, req player.OpenRequest) error {
+	b.mu.Lock()
+	b.opens = append(b.opens, req)
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *stubBackend) Play(context.Context) error {
+	b.mu.Lock()
+	b.plays++
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *stubBackend) Pause(context.Context) error {
+	b.mu.Lock()
+	b.pauses++
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *stubBackend) SeekTo(_ context.Context, posMS int64) error {
+	b.mu.Lock()
+	b.seeks = append(b.seeks, posMS)
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *stubBackend) SetRate(_ context.Context, r float64) error {
+	b.mu.Lock()
+	b.rates = append(b.rates, r)
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *stubBackend) SetScaleMode(_ context.Context, m player.ScaleMode) error {
+	b.mu.Lock()
+	b.scales = append(b.scales, m)
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *stubBackend) SetSeekStep(context.Context, int) error        { return nil }
+func (b *stubBackend) SetBackgroundPlay(context.Context, bool) error { return nil }
+func (b *stubBackend) OnAppBackground(context.Context) error         { return nil }
+func (b *stubBackend) OnAppForeground(context.Context) error         { return nil }
+func (b *stubBackend) Stop(context.Context) error {
+	b.mu.Lock()
+	b.stopped++
+	b.mu.Unlock()
+	return nil
+}
+
+type stubWinCtrl struct {
+	mu           sync.Mutex
+	orientations []player.OrientationMode
+}
+
+func (w *stubWinCtrl) SetOrientation(_ context.Context, o player.OrientationMode) error {
+	w.mu.Lock()
+	w.orientations = append(w.orientations, o)
+	w.mu.Unlock()
+	return nil
+}
+func (w *stubWinCtrl) SetKeepScreenOn(context.Context, bool) error { return nil }
+func (w *stubWinCtrl) SetImmersive(context.Context, bool) error    { return nil }
+
+func waitUntil(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("condition not met before timeout")
+}
+
+func tap(tt *ui.Tester, x, y float32) {
+	tt.FingerDown(x, y)
+	tt.Advance(20 * time.Millisecond)
+	tt.FingerUp(x, y)
+	tt.Frame()
+}
+
+func TestPlayerViewDoubleTapSeekAndSingleTapHUD(t *testing.T) {
+	ctx := context.Background()
+	repo := store.NewMemoryStore()
+	be := &stubBackend{}
+	ctrl := player.NewController(repo, be, nil)
+
+	v1 := library.VideoItem{Video: store.Video{ContentURI: "u1", Title: "film.mp4", DurationMS: 120000}}
+	_ = ctrl.Open(ctx, v1, []library.VideoItem{v1})
+	ctrl.HandleBackendState(ctx, player.BackendState{Ready: true, Playing: true, PositionMS: 50000, DurationMS: 120000, Rate: 1.0})
+
+	pv := NewView(ctrl)
+	tt := ui.NewTester(pv.View, 400, 800)
+	pv.ResetForOpen(tt.Now())
+	tt.Frame()
+
+	if !pv.hudVisible {
+		t.Fatalf("expected initial HUD visible after ResetForOpen")
+	}
+	// HUD auto-hides after 3s even while playback timer stops interacting.
+	tt.Advance(hudAutoHideDelay)
+	tt.Frame()
+	if pv.hudVisible {
+		t.Fatalf("expected HUD auto-hidden after %v", hudAutoHideDelay)
+	}
+	if _, ok := tt.Find("返回"); ok {
+		t.Fatalf("expected back icon button absent while HUD hidden")
+	}
+
+	// Simulate an idle pause before tapping the video canvas to summon HUD back.
+	tt.Advance(500 * time.Millisecond)
+	tap(tt, 200, 400)
+	tt.Advance(300 * time.Millisecond)
+	tt.Frame()
+	if !pv.hudVisible {
+		t.Fatalf("expected HUD visible after single finger tap")
+	}
+	if _, ok := tt.Find("返回"); !ok {
+		t.Fatalf("expected back icon button visible after summoning HUD")
+	}
+	if !slices.Contains(tt.Texts(), "film.mp4") {
+		t.Fatalf("expected title in HUD, got %v", tt.Texts())
+	}
+
+	// Operate the summoned HUD pause button with a finger tap.
+	pauseRect, ok := tt.Find("暂停")
+	if !ok {
+		t.Fatalf("expected pause icon button after summoning HUD")
+	}
+	tap(tt, pauseRect.X+pauseRect.W/2, pauseRect.Y+pauseRect.H/2)
+	waitUntil(t, func() bool {
+		be.mu.Lock()
+		defer be.mu.Unlock()
+		return be.pauses == 1
+	})
+	ctrl.HandleBackendState(ctx, player.BackendState{Ready: true, Playing: false, PositionMS: 50000, DurationMS: 120000, Rate: 1.0})
+	tt.Frame()
+
+	// Single tap again to hide HUD.
+	tap(tt, 200, 400)
+	tt.Advance(300 * time.Millisecond)
+	tt.Frame()
+	if pv.hudVisible {
+		t.Fatalf("expected HUD hidden after second single tap")
+	}
+
+	// Dragging >16dp across the video canvas must not toggle HUD back open.
+	tt.FingerDown(200, 400)
+	tt.Advance(16 * time.Millisecond)
+	tt.FingerMove(260, 400)
+	tt.Advance(16 * time.Millisecond)
+	tt.FingerUp(260, 400)
+	tt.Advance(300 * time.Millisecond)
+	tt.Frame()
+	if pv.hudVisible {
+		t.Fatalf("drag gesture must not toggle HUD open")
+	}
+
+	// Canceled touch must not toggle HUD open.
+	tt.FingerDown(200, 400)
+	tt.Advance(16 * time.Millisecond)
+	tt.FingerCancel()
+	tt.Advance(300 * time.Millisecond)
+	tt.Frame()
+	if pv.hudVisible {
+		t.Fatalf("canceled touch must not toggle HUD open")
+	}
+
+	// Double-tap right side -> +10s seek without opening HUD, and 3rd tap -> +20s combo.
+	tap(tt, 340, 400)
+	tt.Advance(100 * time.Millisecond)
+	tap(tt, 340, 400)
+	waitUntil(t, func() bool {
+		be.mu.Lock()
+		defer be.mu.Unlock()
+		return len(be.seeks) == 1 && be.seeks[0] == 60000
+	})
+	if pv.hudVisible {
+		t.Fatalf("double-tap seek must not force HUD open")
+	}
+	if !slices.Contains(tt.Texts(), "+10s") {
+		t.Fatalf("expected ripple text '+10s' in %v", tt.Texts())
+	}
+
+	// Combo 3rd tap within 750ms -> seeks another +10s to 70000ms.
+	tt.Advance(200 * time.Millisecond)
+	tap(tt, 340, 400)
+	waitUntil(t, func() bool {
+		be.mu.Lock()
+		defer be.mu.Unlock()
+		return len(be.seeks) == 2 && be.seeks[1] == 70000
+	})
+	if !slices.Contains(tt.Texts(), "+20s") {
+		t.Fatalf("expected combo ripple text '+20s' in %v", tt.Texts())
+	}
+
+	// Wait out combo window, then double-tap left side -> -10s seek.
+	tt.Advance(900 * time.Millisecond)
+	tap(tt, 60, 400)
+	tt.Advance(100 * time.Millisecond)
+	tap(tt, 60, 400)
+	waitUntil(t, func() bool {
+		be.mu.Lock()
+		defer be.mu.Unlock()
+		return len(be.seeks) == 3 && be.seeks[2] == 60000
+	})
+	if !slices.Contains(tt.Texts(), "-10s") {
+		t.Fatalf("expected left ripple text '-10s' in %v", tt.Texts())
+	}
+
+	// Double-tap center toggles play.
+	tt.Advance(900 * time.Millisecond)
+	tap(tt, 200, 400)
+	tt.Advance(100 * time.Millisecond)
+	tap(tt, 200, 400)
+	waitUntil(t, func() bool {
+		be.mu.Lock()
+		defer be.mu.Unlock()
+		return be.plays == 1
+	})
+}
+
+func TestPlayerViewLockAndControls(t *testing.T) {
+	ctx := context.Background()
+	repo := store.NewMemoryStore()
+	be := &stubBackend{}
+	winCtrl := &stubWinCtrl{}
+	ctrl := player.NewController(repo, be, winCtrl)
+
+	v1 := library.VideoItem{Video: store.Video{ContentURI: "u1", Title: "clip1.mp4", DurationMS: 90000}}
+	v2 := library.VideoItem{Video: store.Video{ContentURI: "u2", Title: "clip2.mp4", DurationMS: 90000}}
+	_ = ctrl.Open(ctx, v1, []library.VideoItem{v1, v2})
+	ctrl.HandleBackendState(ctx, player.BackendState{Ready: true, Playing: true, PositionMS: 30000, DurationMS: 90000, Rate: 1.0})
+
+	pv := NewView(ctrl)
+	backCalled := false
+	pv.OnBackToLibrary = func() { backCalled = true }
+	tt := ui.NewTester(pv.View, 400, 800)
+	pv.ResetForOpen(tt.Now())
+	tt.Frame()
+
+	// Toggle scale mode via icon button: 适应 -> 铺满.
+	if err := tt.Click("适应"); err != nil {
+		t.Fatalf("Click 适应: %v", err)
+	}
+	waitUntil(t, func() bool {
+		be.mu.Lock()
+		defer be.mu.Unlock()
+		return len(be.scales) == 1 && be.scales[0] == player.ScaleCover
+	})
+	tt.Frame()
+	if _, ok := tt.Find("铺满"); !ok {
+		t.Fatalf("expected scale icon label updated to 铺满")
+	}
+
+	// Toggle orientation via icon button: 横屏 -> 竖屏.
+	if err := tt.Click("横屏"); err != nil {
+		t.Fatalf("Click 横屏: %v", err)
+	}
+	waitUntil(t, func() bool {
+		winCtrl.mu.Lock()
+		defer winCtrl.mu.Unlock()
+		return len(winCtrl.orientations) == 1 && winCtrl.orientations[0] == player.OrientationLandscape
+	})
+	tt.Frame()
+	if _, ok := tt.Find("竖屏"); !ok {
+		t.Fatalf("expected orientation icon label updated to 竖屏")
+	}
+
+	// Toggle play/pause via central icon button.
+	if err := tt.Click("暂停"); err != nil {
+		t.Fatalf("Click 暂停: %v", err)
+	}
+	waitUntil(t, func() bool {
+		be.mu.Lock()
+		defer be.mu.Unlock()
+		return be.pauses == 1
+	})
+
+	// Next / Prev icon buttons.
+	if err := tt.Click("下一集"); err != nil {
+		t.Fatalf("Click 下一集: %v", err)
+	}
+	waitUntil(t, func() bool {
+		be.mu.Lock()
+		defer be.mu.Unlock()
+		return len(be.opens) == 2 && be.opens[1].ContentURI == "u2"
+	})
+	tt.Frame()
+	if err := tt.Click("上一集"); err != nil {
+		t.Fatalf("Click 上一集: %v", err)
+	}
+	waitUntil(t, func() bool {
+		be.mu.Lock()
+		defer be.mu.Unlock()
+		return len(be.opens) == 3 && be.opens[2].ContentURI == "u1"
+	})
+	tt.Frame()
+
+	// Speed pill preserves numeric label while accessible under 播放倍速.
+	if err := tt.Click("播放倍速"); err != nil {
+		t.Fatalf("Click 播放倍速: %v", err)
+	}
+	settlePlayerSheet(tt)
+	if err := tt.Click("1.5x"); err != nil {
+		t.Fatalf("Click 1.5x: %v", err)
+	}
+	waitUntil(t, func() bool {
+		be.mu.Lock()
+		defer be.mu.Unlock()
+		return len(be.rates) == 1 && be.rates[0] == 1.5
+	})
+	settlePlayerSheet(tt)
+	if !slices.Contains(tt.Texts(), "1.5x") {
+		t.Fatalf("expected speed badge updated to 1.5x, got %v", tt.Texts())
+	}
+
+	// Slider scrubbing via 进度条 updates seek position on release.
+	sliderRect, ok := tt.Find("进度条")
+	if !ok {
+		t.Fatalf("expected 进度条 slider in HUD")
+	}
+	midY := sliderRect.Y + sliderRect.H/2
+	startX := sliderRect.X + sliderRect.W*0.25
+	endX := sliderRect.X + sliderRect.W*0.75
+	tt.FingerDown(startX, midY)
+	tt.Advance(20 * time.Millisecond)
+	tt.FingerMove(endX, midY)
+	tt.Advance(20 * time.Millisecond)
+	tt.FingerUp(endX, midY)
+	waitUntil(t, func() bool {
+		be.mu.Lock()
+		defer be.mu.Unlock()
+		return len(be.seeks) >= 1
+	})
+
+	// Lock screen -> auto-hides unlock button -> single tap reveals -> double-tap blocked -> unlock works.
+	if err := tt.Click("锁定"); err != nil {
+		t.Fatalf("Click 锁定: %v", err)
+	}
+	tt.Frame()
+	if !pv.locked || !pv.unlockBtnVisible {
+		t.Fatalf("expected locked=true and unlockBtnVisible=true")
+	}
+	tt.Advance(hudAutoHideDelay)
+	tt.Frame()
+	if pv.unlockBtnVisible {
+		t.Fatalf("expected unlock icon button auto-hidden after %v", hudAutoHideDelay)
+	}
+	tap(tt, 200, 400)
+	if !pv.unlockBtnVisible {
+		t.Fatalf("expected finger tap while locked to reveal unlock icon button")
+	}
+
+	be.mu.Lock()
+	seeksBeforeLock := len(be.seeks)
+	be.mu.Unlock()
+	tap(tt, 340, 400)
+	tt.Advance(100 * time.Millisecond)
+	tap(tt, 340, 400)
+	tt.Advance(300 * time.Millisecond)
+	be.mu.Lock()
+	seeksAfterLock := len(be.seeks)
+	be.mu.Unlock()
+	if seeksAfterLock != seeksBeforeLock {
+		t.Fatalf("expected double-tap seek blocked while locked, got %d new seeks", seeksAfterLock-seeksBeforeLock)
+	}
+
+	if err := tt.Click("解锁屏幕"); err != nil {
+		t.Fatalf("Click 解锁屏幕: %v", err)
+	}
+	tt.Frame()
+	if pv.locked || !pv.hudVisible {
+		t.Fatalf("expected unlocked and HUD restored")
+	}
+
+	if err := tt.Click("返回"); err != nil {
+		t.Fatalf("Click 返回: %v", err)
+	}
+	if !backCalled {
+		t.Fatalf("expected OnBackToLibrary callback fired")
+	}
+}
+
+func settlePlayerSheet(tt *ui.Tester) {
+	tt.Frame()
+	for range 100 {
+		tt.Advance(16 * time.Millisecond)
+	}
+}
+
+func TestPlayerViewPlaybackModeSheet(t *testing.T) {
+	ctx := context.Background()
+	repo := store.NewMemoryStore()
+	be := &stubBackend{}
+	ctrl := player.NewController(repo, be, nil)
+
+	v1 := library.VideoItem{Video: store.Video{ContentURI: "u1", Title: "one.mp4", DurationMS: 60000}}
+	v2 := library.VideoItem{Video: store.Video{ContentURI: "u2", Title: "two.mp4", DurationMS: 60000}}
+	_ = ctrl.Open(ctx, v1, []library.VideoItem{v1, v2})
+	ctrl.HandleBackendState(ctx, player.BackendState{Ready: true, Playing: true, PositionMS: 10000, DurationMS: 60000, Rate: 1.0})
+
+	pv := NewView(ctrl)
+	tt := ui.NewTester(pv.View, 400, 800)
+	pv.ResetForOpen(tt.Now())
+	tt.Frame()
+
+	// Default mode icon button label on HUD should be 顺序.
+	if err := tt.Click("顺序"); err != nil {
+		t.Fatalf("Click 顺序: %v", err)
+	}
+	settlePlayerSheet(tt)
+	texts := tt.Texts()
+	for _, want := range []string{"播放模式", "顺序播放", "单曲循环", "随机播放", "播完停止"} {
+		if !slices.Contains(texts, want) {
+			t.Fatalf("expected %q in mode sheet texts %v", want, texts)
+		}
+	}
+
+	// Select 单曲循环 -> button label updates to 单曲.
+	if err := tt.Click("单曲循环"); err != nil {
+		t.Fatalf("Click 单曲循环: %v", err)
+	}
+	waitUntil(t, func() bool {
+		return ctrl.Snapshot().Preferences.EndBehavior == store.EndBehaviorLoop
+	})
+	settlePlayerSheet(tt)
+	if _, ok := tt.Find("单曲"); !ok {
+		t.Fatalf("expected HUD mode icon label updated to 单曲")
+	}
+
+	// Open sheet again and switch to 随机播放 -> label updates to 随机.
+	if err := tt.Click("单曲"); err != nil {
+		t.Fatalf("Click 单曲: %v", err)
+	}
+	settlePlayerSheet(tt)
+	if err := tt.Click("随机播放"); err != nil {
+		t.Fatalf("Click 随机播放: %v", err)
+	}
+	waitUntil(t, func() bool {
+		return ctrl.Snapshot().Preferences.EndBehavior == store.EndBehaviorShuffle
+	})
+	settlePlayerSheet(tt)
+	if _, ok := tt.Find("随机"); !ok {
+		t.Fatalf("expected HUD mode icon label updated to 随机")
+	}
+}
