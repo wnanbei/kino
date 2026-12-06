@@ -4,21 +4,6 @@ on:
   push:
     tags:
       - 'v*'
-  workflow_dispatch:
-    inputs:
-      version:
-        description: 'Release version override (leave empty to use mygo.json version)'
-        required: false
-        default: ''
-        type: string
-      platform:
-        description: 'Target Android build platform'
-        required: false
-        default: 'android/arm64'
-        type: choice
-        options:
-          - android/arm64
-          - android
 
 permissions:
   contents: write
@@ -108,22 +93,10 @@ jobs:
           echo "MYGO_VERSION=$(go list -m -f '{{.Version}}' github.com/egoist/mygo)" >> "${GITHUB_ENV}"
 
       - name: Resolve release metadata
-        env:
-          INPUT_VERSION: ${{ inputs.version }}
-          INPUT_PLATFORM: ${{ inputs.platform }}
         run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            ver="${GITHUB_REF_NAME#v}"
-            plat="android/arm64"
-          else
-            ver="${INPUT_VERSION#v}"
-            if [ -z "${ver}" ]; then
-              ver="$(jq -r '.version' mygo.json)"
-            fi
-            plat="${INPUT_PLATFORM:-android/arm64}"
-          fi
+          ver="${GITHUB_REF_NAME#v}"
           echo "RELEASE_VERSION=${ver}" >> "${GITHUB_ENV}"
-          echo "TARGET_PLATFORM=${plat}" >> "${GITHUB_ENV}"
+          echo "TARGET_PLATFORM=android/arm64" >> "${GITHUB_ENV}"
 
       - name: Configure release signing (optional)
         env:

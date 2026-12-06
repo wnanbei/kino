@@ -1,6 +1,6 @@
 # kino
 
-[![CI](https://github.com/wnanbei/kino/actions/workflows/ci.yml/badge.svg)](https://github.com/wnanbei/kino/actions/workflows/ci.yml)
+[![Release](https://github.com/wnanbei/kino/actions/workflows/release.yml/badge.svg)](https://github.com/wnanbei/kino/actions/workflows/release.yml)
 
 A minimal, distraction-free local video player for Android built with Go and [MyGo](https://github.com/egoist/mygo).
 
@@ -21,8 +21,7 @@ adb install -r build/android/kino-0.1.0.apk
 
 ## CI & Release
 
-- **CI (`.github/workflows/ci.yml`)**: Runs on pushes/PRs to `main` (`gofmt`, `go vet`, `go test -race`, host build, and `android/arm64` APK/AAB build + `SHA256SUMS.txt` artifacts).
-- **Release (`.github/workflows/release.yml`)**: Triggered by pushing a `v*` tag (e.g. `v0.1.0`) or via `workflow_dispatch`. Builds release APK/AAB packages and publishes them to GitHub Releases on tag pushes.
+- **Release (`.github/workflows/release.yml`)**: Triggered exclusively on pushing a `v*` tag (e.g. `v0.1.0`). Runs `gofmt`, `go vet`, and `go test -race`, builds release `android/arm64` APK/AAB packages + `SHA256SUMS.txt`, and publishes them to GitHub Releases.
   - Optional GitHub Actions secrets for release keystore signing (falls back to debug signing when unset):
     - `ANDROID_KEYSTORE_BASE64`
     - `ANDROID_KEY_ALIAS`
