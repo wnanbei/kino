@@ -1,0 +1,174 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version override (leave empty to use mygo.json version)'
+        required: false
+        default: ''
+        type: string
+      platform:
+        description: 'Target Android build platform'
+        required: false
+        default: 'android/arm64'
+        type: choice
+        options:
+          - android/arm64
+          - android
+
+permissions:
+  contents: write
+
+env:
+  GOTOOLCHAIN: auto
+
+jobs:
+  verify:
+    name: Verify Go Suite
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Check gofmt
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "${unformatted}" ]; then
+            echo "The following files are not formatted with gofmt:"
+            echo "${unformatted}"
+            exit 1
+          fi
+
+      - name: Go vet & test
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+
+  build-release:
+    name: Build & Publish Android Release
+    runs-on: ubuntu-latest
+    needs: verify
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('go.sum', 'plugins/**/mygo-plugin.json') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: |
+            platforms;android-36
+            build-tools;36.1.0
+            ndk;28.2.13676358
+            cmake;3.31.6
+
+      - name: Configure MyGo & NDK environment
+        run: |
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/28.2.13676358" >> "${GITHUB_ENV}"
+          echo "MYGO_VERSION=$(go list -m -f '{{.Version}}' github.com/egoist/mygo)" >> "${GITHUB_ENV}"
+
+      - name: Resolve release metadata
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PLATFORM: ${{ inputs.platform }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            ver="${GITHUB_REF_NAME#v}"
+            plat="android/arm64"
+          else
+            ver="${INPUT_VERSION#v}"
+            if [ -z "${ver}" ]; then
+              ver="$(jq -r '.version' mygo.json)"
+            fi
+            plat="${INPUT_PLATFORM:-android/arm64}"
+          fi
+          echo "RELEASE_VERSION=${ver}" >> "${GITHUB_ENV}"
+          echo "TARGET_PLATFORM=${plat}" >> "${GITHUB_ENV}"
+
+      - name: Configure release signing (optional)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -n "${ANDROID_KEYSTORE_BASE64}" ] && [ -n "${ANDROID_KEY_ALIAS}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD}" ]; then
+            ks_path="${RUNNER_TEMP}/kino-release.keystore"
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 -d > "${ks_path}"
+            chmod 600 "${ks_path}"
+            jq --arg ks "${ks_path}" --arg alias "${ANDROID_KEY_ALIAS}" \
+              '.android.keystore = $ks | .android.keyAlias = $alias' mygo.json > "${RUNNER_TEMP}/mygo.json"
+            mv "${RUNNER_TEMP}/mygo.json" mygo.json
+            echo "Configured Android release keystore signing."
+          else
+            echo "::notice::Release signing secrets not set; building with debug signing key."
+          fi
+
+      - name: Build Android release
+        env:
+          MYGO_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          MYGO_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: go run "github.com/egoist/mygo/cmd/mygo@${MYGO_VERSION}" build -platform "${TARGET_PLATFORM}" -version "${RELEASE_VERSION}"
+
+      - name: Cleanup temporary signing files
+        if: always()
+        run: |
+          rm -f "${RUNNER_TEMP}/kino-release.keystore"
+          git checkout -- mygo.json
+
+      - name: Generate checksums
+        run: |
+          (cd build/android && sha256sum *.apk *.aab > SHA256SUMS.txt)
+          ls -lh build/android/
+          cat build/android/SHA256SUMS.txt
+
+      - name: Upload release workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kino-release-${{ env.RELEASE_VERSION }}
+          retention-days: 30
+          if-no-files-found: error
+          path: |
+            build/android/*.apk
+            build/android/*.aab
+            build/android/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            build/android/*.apk
+            build/android/*.aab
+            build/android/SHA256SUMS.txt

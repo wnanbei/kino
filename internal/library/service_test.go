@@ -28,13 +28,13 @@ type fakeProvider struct {
 
 func newFakeProvider() *fakeProvider {
 	return &fakeProvider{
-		folderScans: make(map[string]androidmedia.FolderScanResult),
+		folderScans:  make(map[string]androidmedia.FolderScanResult),
 		folderErrors: make(map[string]error),
-		albumVideos: make(map[string][]androidmedia.ScannedVideo),
-		albumErrors: make(map[string]error),
-		thumbs:      make(map[string]string),
-		metas:       make(map[string]androidmedia.VideoMetadata),
-		permStatus:  androidmedia.PermissionGranted,
+		albumVideos:  make(map[string][]androidmedia.ScannedVideo),
+		albumErrors:  make(map[string]error),
+		thumbs:       make(map[string]string),
+		metas:        make(map[string]androidmedia.VideoMetadata),
+		permStatus:   androidmedia.PermissionGranted,
 	}
 }
 

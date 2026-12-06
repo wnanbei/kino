@@ -18,9 +18,9 @@ type Options struct {
 }
 
 type sheetState struct {
-	offset         ui.Point
-	shown, opened  bool
-	height         float32
+	offset        ui.Point
+	shown, opened bool
+	height        float32
 }
 
 type sheetKey struct{ open *bool }
