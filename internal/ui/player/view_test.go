@@ -75,8 +75,8 @@ func (b *stubBackend) SetBackgroundPlay(_ context.Context, enabled bool) error {
 	b.mu.Unlock()
 	return nil
 }
-func (b *stubBackend) OnAppBackground(context.Context) error         { return nil }
-func (b *stubBackend) OnAppForeground(context.Context) error         { return nil }
+func (b *stubBackend) OnAppBackground(context.Context) error { return nil }
+func (b *stubBackend) OnAppForeground(context.Context) error { return nil }
 func (b *stubBackend) Stop(context.Context) error {
 	b.mu.Lock()
 	b.stopped++
