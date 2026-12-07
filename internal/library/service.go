@@ -14,13 +14,11 @@ import (
 	"github.com/wnanbei/kino/plugins/androidmedia"
 )
 
-// SortOrder controls video ordering inside the library grid.
-type SortOrder string
-
-const (
-	SortNewestFirst SortOrder = "newest"
-	SortTitleAsc    SortOrder = "title"
-)
+// SortSpec controls video ordering field and direction inside the library grid.
+type SortSpec struct {
+	Field     store.SortField
+	Direction store.SortDirection
+}
 
 // Snapshot represents all persisted state needed to render the library view.
 type Snapshot struct {
@@ -381,8 +379,8 @@ func (s *Service) MoveTaskToBack(ctx context.Context) error {
 }
 
 // FilterAndSortVideos filters by sourceID (empty means all sources), attaches resume
-// progress from playback states, and sorts deterministically.
-func FilterAndSortVideos(videos []store.Video, playback map[string]store.PlaybackState, sourceID string, sortBy SortOrder) []VideoItem {
+// progress from playback states, and sorts deterministically by spec.
+func FilterAndSortVideos(videos []store.Video, playback map[string]store.PlaybackState, sourceID string, spec SortSpec) []VideoItem {
 	items := make([]VideoItem, 0, len(videos))
 	for _, v := range videos {
 		if sourceID != "" && v.SourceID != sourceID {
@@ -408,17 +406,65 @@ func FilterAndSortVideos(videos []store.Video, playback map[string]store.Playbac
 		items = append(items, item)
 	}
 
+	field := spec.Field
+	if field == "" {
+		field = store.SortByModified
+	}
+	dir := spec.Direction
+	if dir == "" {
+		dir = store.SortDesc
+	}
+	asc := dir == store.SortAsc
+
 	sort.Slice(items, func(i, j int) bool {
-		if sortBy == SortTitleAsc {
-			li, lj := strings.ToLower(items[i].Title), strings.ToLower(items[j].Title)
-			if li != lj {
-				return li < lj
+		a, b := items[i], items[j]
+		switch field {
+		case store.SortByTitle:
+			la, lb := strings.ToLower(a.Title), strings.ToLower(b.Title)
+			if la != lb {
+				if asc {
+					return la < lb
+				}
+				return la > lb
+			}
+			if a.Title != b.Title {
+				if asc {
+					return a.Title < b.Title
+				}
+				return a.Title > b.Title
+			}
+		case store.SortByDuration:
+			if a.DurationMS != b.DurationMS {
+				if asc {
+					return a.DurationMS < b.DurationMS
+				}
+				return a.DurationMS > b.DurationMS
+			}
+		case store.SortBySize:
+			if a.SizeBytes != b.SizeBytes {
+				if asc {
+					return a.SizeBytes < b.SizeBytes
+				}
+				return a.SizeBytes > b.SizeBytes
+			}
+		default: // store.SortByModified
+			if a.ModifiedAt != b.ModifiedAt {
+				if asc {
+					return a.ModifiedAt < b.ModifiedAt
+				}
+				return a.ModifiedAt > b.ModifiedAt
 			}
 		}
-		if items[i].ModifiedAt != items[j].ModifiedAt {
-			return items[i].ModifiedAt > items[j].ModifiedAt
+
+		// Deterministic tie-breakers.
+		la, lb := strings.ToLower(a.Title), strings.ToLower(b.Title)
+		if la != lb {
+			return la < lb
 		}
-		return strings.ToLower(items[i].Title) < strings.ToLower(items[j].Title)
+		if a.ModifiedAt != b.ModifiedAt {
+			return a.ModifiedAt > b.ModifiedAt
+		}
+		return a.ContentURI < b.ContentURI
 	})
 	return items
 }

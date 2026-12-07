@@ -72,6 +72,24 @@ const (
 	ThemeDark   ThemeMode = "dark"
 )
 
+// SortField identifies which attribute orders videos in the library grid.
+type SortField string
+
+const (
+	SortByModified SortField = "modified"
+	SortByTitle    SortField = "title"
+	SortByDuration SortField = "duration"
+	SortBySize     SortField = "size"
+)
+
+// SortDirection identifies ascending or descending video ordering.
+type SortDirection string
+
+const (
+	SortAsc  SortDirection = "asc"
+	SortDesc SortDirection = "desc"
+)
+
 // Preferences holds Kino's minimal user settings.
 type Preferences struct {
 	SeekStepSec           int
@@ -80,6 +98,8 @@ type Preferences struct {
 	DefaultRate           float64
 	EndBehavior           EndBehavior
 	ThemeMode             ThemeMode
+	SortField             SortField
+	SortDirection         SortDirection
 }
 
 // DefaultPreferences returns Kino's initial out-of-the-box settings.
@@ -91,6 +111,8 @@ func DefaultPreferences() Preferences {
 		DefaultRate:           1.0,
 		EndBehavior:           EndBehaviorNext,
 		ThemeMode:             ThemeSystem,
+		SortField:             SortByModified,
+		SortDirection:         SortDesc,
 	}
 }
 

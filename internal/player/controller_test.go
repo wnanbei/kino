@@ -140,15 +140,32 @@ func TestControllerBackgroundAndEndBehaviors(t *testing.T) {
 		t.Fatalf("expected OnAppForeground once, got %d", be.fgCount)
 	}
 
-	// BackgroundPlay disabled -> Suspend pauses playback.
-	prefs := store.DefaultPreferences()
-	prefs.BackgroundPlay = false
-	prefs.EndBehavior = store.EndBehaviorNext
-	ctrl.SetPreferences(ctx, prefs)
+	// BackgroundPlay disabled -> Suspend pauses playback even if state.Playing wasn't true yet (e.g. buffering).
+	if err := ctrl.SetBackgroundPlay(ctx, false); err != nil {
+		t.Fatalf("SetBackgroundPlay(false): %v", err)
+	}
+	if be.bgPlay {
+		t.Fatalf("expected backend SetBackgroundPlay(false)")
+	}
+	savedPrefs, _ := repo.GetPreferences(ctx)
+	if savedPrefs.BackgroundPlay {
+		t.Fatalf("expected BackgroundPlay=false persisted")
+	}
+	ctrl.HandleBackendState(ctx, BackendState{Ready: false, Playing: false, PositionMS: 12000, DurationMS: 40000})
 	ctrl.HandleSuspend(ctx)
 	if be.pauseCount != 1 {
 		t.Fatalf("expected Pause when background play disabled, got %d", be.pauseCount)
 	}
+
+	// Re-enable BackgroundPlay -> stays active in background and auto-advances without keepScreenOn.
+	if err := ctrl.SetBackgroundPlay(ctx, true); err != nil {
+		t.Fatalf("SetBackgroundPlay(true): %v", err)
+	}
+	if !be.bgPlay {
+		t.Fatalf("expected backend SetBackgroundPlay(true)")
+	}
+	ctrl.HandleBackendState(ctx, BackendState{Ready: true, Playing: true, PositionMS: 12000, DurationMS: 40000})
+	ctrl.HandleSuspend(ctx)
 
 	// Remote fastForward uses configured SeekStepSec (10s).
 	ctrl.HandleBackendState(ctx, BackendState{Ready: true, Playing: true, PositionMS: 15000, DurationMS: 40000})
@@ -157,10 +174,16 @@ func TestControllerBackgroundAndEndBehaviors(t *testing.T) {
 		t.Fatalf("expected remote fastForward to 25000ms, got %+v", be.seeks)
 	}
 
-	// EndBehaviorNext advances automatically to v2.
+	// EndBehaviorNext advances automatically to v2 while in background without turning screen on.
+	keepOnBefore := len(wc.keepOn)
 	ctrl.HandleBackendState(ctx, BackendState{Ready: true, Playing: false, Ended: true, PositionMS: 40000, DurationMS: 40000})
 	if len(be.opened) != 2 || be.opened[1].ContentURI != "u2" {
 		t.Fatalf("expected auto-advance to u2, got %+v", be.opened)
+	}
+	for _, on := range wc.keepOn[keepOnBefore:] {
+		if on {
+			t.Fatalf("expected SetKeepScreenOn(true) NOT called while in background, got %+v", wc.keepOn[keepOnBefore:])
+		}
 	}
 
 	// Verify debounced progress saved.

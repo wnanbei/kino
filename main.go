@@ -103,6 +103,7 @@ func main() {
 	var libView *libraryui.View
 	var plyView *playerui.View
 	var plyCtrl *player.Controller
+	var winCtrl androidWindowControl
 	var thumbs *libraryui.ThumbManager
 	var surfaceView *androidplayback.SurfaceView
 
@@ -114,15 +115,9 @@ func main() {
 		fn()
 	}
 
-	syncMiniPlayer := func() {
-		if libView == nil || plyCtrl == nil {
-			return
-		}
-		snap := plyCtrl.Snapshot()
-		libView.MiniPlayer = libraryui.MiniPlayerState{
-			Active:  snap.Active,
-			Title:   snap.Item.Title,
-			Playing: snap.State.Playing,
+	invalidateWin := func() {
+		if w := winPtr.Load(); w != nil {
+			w.Invalidate()
 		}
 	}
 
@@ -147,7 +142,7 @@ func main() {
 		if mobileAvailable {
 			backend = pbClient
 		}
-		winCtrl := androidWindowControl{available: mobileAvailable}
+		winCtrl = androidWindowControl{available: mobileAvailable}
 
 		plyCtrl = player.NewController(repo, backend, winCtrl)
 		plyView = playerui.NewView(plyCtrl)
@@ -165,9 +160,7 @@ func main() {
 			screen.Store(int32(screenPlayer))
 			mygo.SystemBars.SetStyle(mygo.BarStyleLight)
 			plyView.ResetForOpen(time.Now())
-			if w := winPtr.Load(); w != nil {
-				w.Invalidate()
-			}
+			invalidateWin()
 			go func() {
 				_ = winCtrl.SetImmersive(context.Background(), true)
 			}()
@@ -176,16 +169,15 @@ func main() {
 		leavePlayerToLibrary := func() {
 			screen.Store(int32(screenLibrary))
 			applyAppearance(plyCtrl.Snapshot().Preferences.ThemeMode, false)
-			syncMiniPlayer()
-			if w := winPtr.Load(); w != nil {
-				w.Invalidate()
-			}
+			invalidateWin()
 			go func() {
-				_ = winCtrl.SetImmersive(context.Background(), false)
-				_ = winCtrl.SetKeepScreenOn(context.Background(), false)
-				plyCtrl.ResetOrientation(context.Background())
+				ctx := context.Background()
+				_ = plyCtrl.Stop(ctx)
+				_ = winCtrl.SetImmersive(ctx, false)
+				_ = winCtrl.SetKeepScreenOn(ctx, false)
+				plyCtrl.ResetOrientation(ctx)
+				libView.LoadAsync()
 			}()
-			libView.LoadAsync()
 		}
 
 		libView.OnSnapshot = func(snap library.Snapshot) {
@@ -207,33 +199,7 @@ func main() {
 			enterPlayer()
 			go func() {
 				_ = plyCtrl.Open(context.Background(), item, queue)
-				dispatch(syncMiniPlayer)
-			}()
-		}
-
-		libView.OnReopenPlayer = func() {
-			if !plyCtrl.Snapshot().Active {
-				return
-			}
-			enterPlayer()
-			if plyCtrl.Snapshot().State.Playing {
-				go func() {
-					_ = winCtrl.SetKeepScreenOn(context.Background(), true)
-				}()
-			}
-		}
-
-		libView.OnMiniTogglePlay = func() {
-			go func() {
-				_ = plyCtrl.TogglePlayPause(context.Background())
-				dispatch(syncMiniPlayer)
-			}()
-		}
-
-		libView.OnMiniClose = func() {
-			go func() {
-				_ = plyCtrl.Stop(context.Background())
-				dispatch(syncMiniPlayer)
+				invalidateWin()
 			}()
 		}
 
@@ -273,13 +239,13 @@ func main() {
 			pbClient.OnState(func(st player.BackendState) {
 				go func() {
 					plyCtrl.HandleBackendState(context.Background(), st)
-					dispatch(syncMiniPlayer)
+					invalidateWin()
 				}()
 			})
 			pbClient.OnRemoteCommand(func(cmd player.RemoteCommand, posMS int64) {
 				go func() {
 					plyCtrl.HandleRemoteCommand(context.Background(), cmd, posMS)
-					dispatch(syncMiniPlayer)
+					invalidateWin()
 				}()
 			})
 			pbClient.OnOpenPlayer(func() {
@@ -301,7 +267,7 @@ func main() {
 		}
 		go func() {
 			plyCtrl.HandleSuspend(context.Background())
-			dispatch(syncMiniPlayer)
+			invalidateWin()
 		}()
 	})
 
@@ -311,8 +277,12 @@ func main() {
 		}
 		onPlayer := activeScreen(screen.Load()) == screenPlayer
 		go func() {
-			plyCtrl.HandleResume(context.Background(), onPlayer)
-			dispatch(syncMiniPlayer)
+			ctx := context.Background()
+			plyCtrl.HandleResume(ctx, onPlayer)
+			if onPlayer {
+				_ = winCtrl.SetImmersive(ctx, true)
+			}
+			invalidateWin()
 		}()
 	})
 

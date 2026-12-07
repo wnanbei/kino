@@ -13,6 +13,8 @@ const (
 	prefDefaultRate           = "default_rate"
 	prefEndBehavior           = "end_behavior"
 	prefThemeMode             = "theme_mode"
+	prefSortField             = "sort_field"
+	prefSortDirection         = "sort_direction"
 )
 
 type sqlStatement struct {
@@ -295,6 +297,16 @@ func (s *SQLiteStore) GetPreferences(ctx context.Context) (Preferences, error) {
 			case ThemeSystem, ThemeLight, ThemeDark:
 				prefs.ThemeMode = ThemeMode(v)
 			}
+		case prefSortField:
+			switch SortField(v) {
+			case SortByModified, SortByTitle, SortByDuration, SortBySize:
+				prefs.SortField = SortField(v)
+			}
+		case prefSortDirection:
+			switch SortDirection(v) {
+			case SortAsc, SortDesc:
+				prefs.SortDirection = SortDirection(v)
+			}
 		}
 	}
 	return prefs, nil
@@ -305,6 +317,14 @@ func (s *SQLiteStore) SavePreferences(ctx context.Context, prefs Preferences) er
 	if themeMode == "" {
 		themeMode = ThemeSystem
 	}
+	sortField := prefs.SortField
+	if sortField == "" {
+		sortField = SortByModified
+	}
+	sortDirection := prefs.SortDirection
+	if sortDirection == "" {
+		sortDirection = SortDesc
+	}
 	entries := [][2]string{
 		{prefSeekStepSec, strconv.Itoa(prefs.SeekStepSec)},
 		{prefBackgroundPlay, strconv.FormatBool(prefs.BackgroundPlay)},
@@ -312,6 +332,8 @@ func (s *SQLiteStore) SavePreferences(ctx context.Context, prefs Preferences) er
 		{prefDefaultRate, strconv.FormatFloat(prefs.DefaultRate, 'f', 2, 64)},
 		{prefEndBehavior, string(prefs.EndBehavior)},
 		{prefThemeMode, string(themeMode)},
+		{prefSortField, string(sortField)},
+		{prefSortDirection, string(sortDirection)},
 	}
 	stmts := make([]sqlStatement, 0, len(entries))
 	for _, kv := range entries {

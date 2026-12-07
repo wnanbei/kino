@@ -151,6 +151,23 @@ func (c *Controller) SetPreferences(ctx context.Context, prefs store.Preferences
 	}
 }
 
+// SetBackgroundPlay updates and persists whether audio continues when leaving the app.
+func (c *Controller) SetBackgroundPlay(ctx context.Context, enabled bool) error {
+	c.mu.Lock()
+	c.prefs.BackgroundPlay = enabled
+	active := c.active
+	prefs := c.prefs
+	c.mu.Unlock()
+
+	if active && c.backend != nil {
+		_ = c.backend.SetBackgroundPlay(ctx, enabled)
+	}
+	if c.repo != nil {
+		return c.repo.SavePreferences(ctx, prefs)
+	}
+	return nil
+}
+
 // SetPlaybackMode changes and persists the playback progression mode (next/loop/shuffle/stop).
 func (c *Controller) SetPlaybackMode(ctx context.Context, mode store.EndBehavior) error {
 	switch mode {
@@ -254,6 +271,7 @@ func (c *Controller) openAtIndex(ctx context.Context, idx int) error {
 		Rate:       c.prefs.DefaultRate,
 	}
 	sourceName := c.sourceNames[item.SourceID]
+	inBg := c.inBackground
 	req := OpenRequest{
 		ContentURI:     item.ContentURI,
 		Title:          item.Title,
@@ -270,7 +288,7 @@ func (c *Controller) openAtIndex(ctx context.Context, idx int) error {
 	}
 	c.mu.Unlock()
 
-	if c.winCtrl != nil {
+	if !inBg && c.winCtrl != nil {
 		_ = c.winCtrl.SetKeepScreenOn(ctx, true)
 	}
 	if c.backend != nil {
@@ -651,7 +669,6 @@ func (c *Controller) HandleSuspend(ctx context.Context) {
 	c.mu.Lock()
 	c.inBackground = true
 	active := c.active
-	playing := c.state.Playing
 	bgPlay := c.prefs.BackgroundPlay
 	c.mu.Unlock()
 
@@ -661,9 +678,9 @@ func (c *Controller) HandleSuspend(ctx context.Context) {
 	if !active || c.backend == nil {
 		return
 	}
-	if playing && bgPlay {
+	if bgPlay {
 		_ = c.backend.OnAppBackground(ctx)
-	} else if playing {
+	} else {
 		_ = c.backend.Pause(ctx)
 	}
 }

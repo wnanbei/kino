@@ -112,6 +112,27 @@ func TestLibraryViewFilterAndRemoveSource(t *testing.T) {
 	if !slices.Contains(texts, "lecture_01.mp4") || !slices.Contains(texts, "camera_01.mp4") {
 		t.Fatalf("expected both videos in initial All view, got %v", texts)
 	}
+	// Top bar and sort controls must be square icon buttons (no text CTA "+ 添加").
+	if slices.Contains(texts, "+ 添加") {
+		t.Fatalf("did not expect text button '+ 添加' in %v", texts)
+	}
+	for _, tc := range []struct {
+		label string
+		size  float32
+	}{
+		{"刷新", 36},
+		{"添加媒体源", 36},
+		{"设置", 36},
+		{"排序", 32},
+	} {
+		rect, ok := tt.Find(tc.label)
+		if !ok {
+			t.Fatalf("expected accessible icon button %q", tc.label)
+		}
+		if rect.W != tc.size || rect.H != tc.size {
+			t.Fatalf("expected %q to be a %vx%v icon button, got %+v", tc.label, tc.size, tc.size, rect)
+		}
+	}
 
 	// Switch filter pill to Lectures.
 	if err := tt.Click("Lectures"); err != nil {
@@ -150,45 +171,107 @@ func TestLibraryViewFilterAndRemoveSource(t *testing.T) {
 	}
 }
 
-func TestLibraryViewMiniPlayingBar(t *testing.T) {
+func TestLibraryViewSortingAndPersistence(t *testing.T) {
+	ctx := context.Background()
 	repo := store.NewMemoryStore()
+	_ = repo.UpsertSource(ctx, store.Source{
+		ID:          "src-1",
+		Kind:        store.SourceFolder,
+		URIOrBucket: "content://tree/mix",
+		DisplayName: "Mix",
+		Status:      store.SourceOK,
+		AddedAt:     1,
+	})
+	_ = repo.SyncSourceVideos(ctx, "src-1", []store.Video{
+		{ID: "v1", SourceID: "src-1", ContentURI: "u1", Title: "zeta.mp4", DurationMS: 300000, SizeBytes: 100, ModifiedAt: 100},
+		{ID: "v2", SourceID: "src-1", ContentURI: "u2", Title: "alpha.mp4", DurationMS: 100000, SizeBytes: 500, ModifiedAt: 300},
+		{ID: "v3", SourceID: "src-1", ContentURI: "u3", Title: "mid.mp4", DurationMS: 200000, SizeBytes: 250, ModifiedAt: 200},
+	}, nil)
+
 	svc := library.NewService(repo, &stubProvider{})
 	v := NewView(svc, nil, nil)
-
-	var reopened, toggled, stopped bool
-	v.OnReopenPlayer = func() { reopened = true }
-	v.OnMiniTogglePlay = func() { toggled = true }
-	v.OnMiniClose = func() { stopped = true }
-	v.MiniPlayer = MiniPlayerState{
-		Active:  true,
-		Title:   "bg_track.mp4",
-		Playing: true,
+	snap, err := svc.LoadSnapshot(ctx)
+	if err != nil {
+		t.Fatalf("LoadSnapshot: %v", err)
 	}
+	v.SetSnapshot(snap)
 
 	tt := ui.NewTester(v.View, 412, 860)
-	if !slices.Contains(tt.Texts(), "bg_track.mp4") || !slices.Contains(tt.Texts(), "暂停") {
-		t.Fatalf("expected mini playing bar in %v", tt.Texts())
+	// Default: ModifiedAt DESC -> alpha (300), mid (200), zeta (100).
+	assertOrder := func(want []string) {
+		t.Helper()
+		texts := tt.Texts()
+		pos := make([]int, len(want))
+		for i, w := range want {
+			idx := slices.Index(texts, w)
+			if idx < 0 {
+				t.Fatalf("missing %q in texts %v", w, texts)
+			}
+			pos[i] = idx
+		}
+		for i := 1; i < len(pos); i++ {
+			if pos[i] <= pos[i-1] {
+				t.Fatalf("unexpected order for %v in texts %v", want, texts)
+			}
+		}
+	}
+	assertOrder([]string{"alpha.mp4", "mid.mp4", "zeta.mp4"})
+
+	// Open sort sheet via icon button.
+	if err := tt.Click("排序"); err != nil {
+		t.Fatalf("Click 排序: %v", err)
+	}
+	settleSheet(tt)
+	if !v.sortSheetOpen {
+		t.Fatalf("expected sortSheetOpen=true")
 	}
 
-	if err := tt.Click("暂停"); err != nil {
-		t.Fatalf("Click 暂停: %v", err)
+	// Switch to 正序 (ModifiedAt ASC -> zeta, mid, alpha).
+	if err := tt.Click("正序"); err != nil {
+		t.Fatalf("Click 正序: %v", err)
 	}
-	if !toggled {
-		t.Fatalf("expected OnMiniTogglePlay called")
-	}
+	tt.Frame()
+	assertOrder([]string{"zeta.mp4", "mid.mp4", "alpha.mp4"})
 
-	if err := tt.Click("bg_track.mp4"); err != nil {
-		t.Fatalf("Click mini bar title: %v", err)
+	// Switch to 文件名称 (Title ASC -> alpha, mid, zeta).
+	if err := tt.Click("文件名称"); err != nil {
+		t.Fatalf("Click 文件名称: %v", err)
 	}
-	if !reopened {
-		t.Fatalf("expected OnReopenPlayer called")
-	}
+	tt.Frame()
+	assertOrder([]string{"alpha.mp4", "mid.mp4", "zeta.mp4"})
 
-	if err := tt.Click("停止"); err != nil {
-		t.Fatalf("Click 停止: %v", err)
+	// Switch to 视频时长 + 倒序 (Duration DESC -> zeta 300s, mid 200s, alpha 100s).
+	if err := tt.Click("视频时长"); err != nil {
+		t.Fatalf("Click 视频时长: %v", err)
 	}
-	if !stopped {
-		t.Fatalf("expected OnMiniClose called")
+	if err := tt.Click("倒序"); err != nil {
+		t.Fatalf("Click 倒序: %v", err)
+	}
+	tt.Frame()
+	assertOrder([]string{"zeta.mp4", "mid.mp4", "alpha.mp4"})
+
+	// Switch to 文件大小 + 正序 (Size ASC -> zeta 100B, mid 250B, alpha 500B).
+	if err := tt.Click("文件大小"); err != nil {
+		t.Fatalf("Click 文件大小: %v", err)
+	}
+	if err := tt.Click("正序"); err != nil {
+		t.Fatalf("Click 正序: %v", err)
+	}
+	tt.Frame()
+	assertOrder([]string{"zeta.mp4", "mid.mp4", "alpha.mp4"})
+
+	// Verify persisted preferences.
+	deadline := time.Now().Add(time.Second)
+	var saved store.Preferences
+	for time.Now().Before(deadline) {
+		saved, _ = repo.GetPreferences(ctx)
+		if saved.SortField == store.SortBySize && saved.SortDirection == store.SortAsc {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if saved.SortField != store.SortBySize || saved.SortDirection != store.SortAsc {
+		t.Fatalf("expected SortBySize + SortAsc persisted, got %+v", saved)
 	}
 }
 

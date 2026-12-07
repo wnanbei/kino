@@ -25,13 +25,6 @@ type uiKey struct {
 	id   any
 }
 
-// MiniPlayerState describes active background playback shown on the library Mini Playing Bar.
-type MiniPlayerState struct {
-	Active  bool
-	Title   string
-	Playing bool
-}
-
 // View renders the curated local video library, source filters, and bottom sheets.
 type View struct {
 	svc      *library.Service
@@ -40,20 +33,14 @@ type View struct {
 
 	OnOpenVideo          func(item library.VideoItem, queue []library.VideoItem)
 	OnRootBack           func()
-	OnReopenPlayer       func()
-	OnMiniTogglePlay     func()
-	OnMiniClose          func()
 	OnPreferencesChanged func(store.Preferences)
 	OnSnapshot           func(library.Snapshot)
-
-	MiniPlayer MiniPlayerState
 
 	sources        []store.Source
 	videos         []store.Video
 	playback       map[string]store.PlaybackState
 	prefs          store.Preferences
 	selectedSource string
-	sortBy         library.SortOrder
 	filtered       []library.VideoItem
 	filteredDirty  bool
 	gridState      ui.GridState
@@ -70,7 +57,8 @@ type View struct {
 	albumCandidates []library.AlbumCandidate
 	albumSelected   map[string]bool
 
-	settingsOpen bool
+	sortSheetOpen bool
+	settingsOpen  bool
 
 	pendingMu sync.Mutex
 	pending   []func()
@@ -83,7 +71,6 @@ func NewView(svc *library.Service, thumbs *ThumbManager, dispatch DispatchFunc) 
 		thumbs:        thumbs,
 		playback:      make(map[string]store.PlaybackState),
 		prefs:         store.DefaultPreferences(),
-		sortBy:        library.SortNewestFirst,
 		filteredDirty: true,
 		albumSelected: make(map[string]bool),
 	}
@@ -147,9 +134,24 @@ func (v *View) ApplyThumbResult(uri, thumbPath string, meta androidmedia.VideoMe
 	}
 }
 
+func (v *View) currentSortSpec() library.SortSpec {
+	field := v.prefs.SortField
+	if field == "" {
+		field = store.SortByModified
+	}
+	dir := v.prefs.SortDirection
+	if dir == "" {
+		dir = store.SortDesc
+	}
+	return library.SortSpec{
+		Field:     field,
+		Direction: dir,
+	}
+}
+
 func (v *View) filteredVideos() []library.VideoItem {
 	if v.filteredDirty {
-		v.filtered = library.FilterAndSortVideos(v.videos, v.playback, v.selectedSource, v.sortBy)
+		v.filtered = library.FilterAndSortVideos(v.videos, v.playback, v.selectedSource, v.currentSortSpec())
 		v.filteredDirty = false
 	}
 	return v.filtered
@@ -209,6 +211,10 @@ func (v *View) HandleBack() bool {
 		v.addSourceOpen = false
 		return true
 	}
+	if v.sortSheetOpen {
+		v.sortSheetOpen = false
+		return true
+	}
 	if v.settingsOpen {
 		v.settingsOpen = false
 		return true
@@ -256,64 +262,26 @@ func (v *View) View(c *ui.Context) {
 				v.renderVideoGrid(c, filtered, p)
 			}
 		}
-
-		if v.MiniPlayer.Active {
-			v.renderMiniPlayingBar(c, p)
-		}
 	})
 
 	v.renderAddSourceSheet(c, p)
 	v.renderAlbumPickerSheet(c, p)
+	v.renderSortSheet(c, p)
 	v.renderSettingsSheet(c, p)
 }
 
-func (v *View) renderMiniPlayingBar(c *ui.Context, p theme.Palette) {
-	bar := ui.Row(c).FillWidth().Margin(4, 12, 10, 12).Padding(10, 12).Radius(14).
-		Background(p.BgSurface).Border(1, p.Border).AlignItems(ui.Center).Gap(10)
-	bar.Children(func() {
-		statusIcon := icons.Pause
-		if v.MiniPlayer.Playing {
-			statusIcon = icons.Play
-		}
-		ui.Icon(c, statusIcon).Size(16, 16).TextColor(p.Accent)
-		title := v.MiniPlayer.Title
-		if title == "" {
-			title = "正在后台播放"
-		}
-		ui.Text(c, title).FontSize(14).FontWeight(600).TextColor(p.TextPrimary).
-			Grow(1).MaxLines(1).Ellipsis("...")
-
-		toggleIcon := icons.Play
-		toggleLabel := "播放"
-		if v.MiniPlayer.Playing {
-			toggleIcon = icons.Pause
-			toggleLabel = "暂停"
-		}
-		if miniIconButton(c, toggleIcon, p.BgElevated, p.TextPrimary, toggleLabel).Clicked() {
-			if v.OnMiniTogglePlay != nil {
-				v.OnMiniTogglePlay()
-			}
-		}
-		if miniIconButton(c, icons.Close, p.BgElevated, p.TextMuted, "停止").Clicked() {
-			if v.OnMiniClose != nil {
-				v.OnMiniClose()
-			}
-		}
-	})
-	if bar.Clicked() && v.OnReopenPlayer != nil {
-		v.OnReopenPlayer()
-	}
-}
-
-func miniIconButton(c *ui.Context, icon *ui.SVG, bg, fg ui.Color, label string) ui.Element {
+func libraryIconButton(c *ui.Context, icon *ui.SVG, size, iconSize float32, bg, border, fg ui.Color, label string) ui.Element {
 	el := ui.ButtonBase(c).
-		Size(34, 34).
-		Radius(17).
+		Size(size, size).
+		Radius(size / 2).
 		Background(bg).
 		TextColor(fg).
 		Label(label)
+	if border.A > 0 {
+		el.Border(1, border)
+	}
 	el.Children(func() {
-		ui.Icon(c, icon).Size(17, 17)
+		ui.Icon(c, icon).Size(iconSize, iconSize)
 	})
 	return el
 }
@@ -324,33 +292,30 @@ func (v *View) renderTopBar(c *ui.Context, p theme.Palette) {
 		ui.Spacer(c)
 
 		if len(v.sources) > 0 {
-			refreshLabel := "刷新"
+			fg := p.TextMuted
 			if v.busy {
-				refreshLabel = "扫描中"
+				fg = p.TextMuted.Alpha(0.4)
 			}
-			if ui.Button(c, refreshLabel).Height(34).PaddingX(12).Radius(17).
-				Background(p.BgSurface).TextColor(p.TextMuted).Clicked() && !v.busy {
+			if libraryIconButton(c, icons.Refresh, 36, 18, p.BgSurface, p.Border, fg, "刷新").Clicked() && !v.busy {
 				v.RefreshAsync()
 			}
 		}
 
-		if ui.Button(c, "+ 添加").Height(34).PaddingX(12).Radius(17).
-			Background(p.BgElevated).TextColor(p.TextPrimary).Clicked() {
+		if libraryIconButton(c, icons.Plus, 36, 18, p.BgSurface, p.Border, p.TextPrimary, "添加媒体源").Clicked() {
 			v.addSourceOpen = true
 		}
 
-		if ui.Button(c, "设置").Height(34).PaddingX(12).Radius(17).
-			Background(p.BgSurface).TextColor(p.TextMuted).Clicked() {
+		if libraryIconButton(c, icons.Settings, 36, 18, p.BgSurface, p.Border, p.TextMuted, "设置").Clicked() {
 			v.settingsOpen = true
 		}
 	})
 }
 
 func (v *View) renderStatusBanner(c *ui.Context, p theme.Palette) {
-	ui.Row(c).FillWidth().Margin(0, 16, 8, 16).Padding(10, 14).Radius(10).
-		Background(p.BgElevated).AlignItems(ui.Center).Gap(8).Children(func() {
+	ui.Row(c).FillWidth().Margin(0, 16, 8, 16).Padding(10, 14).Radius(12).
+		Background(p.BgElevated).Border(1, p.Border).AlignItems(ui.Center).Gap(8).Children(func() {
 		ui.Text(c, v.statusMessage).FontSize(13).TextColor(p.TextPrimary).Grow(1)
-		if ui.Button(c, "关闭").FontSize(12).Padding(4, 8).Background(p.BgSurface).TextColor(p.TextMuted).Clicked() {
+		if libraryIconButton(c, icons.Close, 28, 15, p.BgSurface, p.Border, p.TextMuted, "关闭").Clicked() {
 			v.statusMessage = ""
 		}
 	})
@@ -358,6 +323,9 @@ func (v *View) renderStatusBanner(c *ui.Context, p theme.Palette) {
 
 func (v *View) renderEmptyState(c *ui.Context, p theme.Palette) {
 	ui.Column(c).FillWidth().Grow(1).Center().Padding(32).Gap(12).Children(func() {
+		ui.Column(c).Size(56, 56).Radius(28).Background(p.BgSurface).Border(1, p.Border).Center().Children(func() {
+			ui.Icon(c, icons.Film).Size(24, 24).TextColor(p.TextMuted)
+		})
 		ui.Text(c, "仅展示手动添加的文件夹或相册").FontSize(16).FontWeight(600).TextColor(p.TextPrimary)
 		ui.Text(c, "Kino 不会自动扫描全盘视频，你的本地媒体完全由你决定。").FontSize(13).TextColor(p.TextMuted).TextAlign(ui.Center)
 		ui.Box(c).Height(6)
@@ -369,17 +337,28 @@ func (v *View) renderEmptyState(c *ui.Context, p theme.Palette) {
 }
 
 func (v *View) renderSourcePills(c *ui.Context, p theme.Palette) {
-	ui.ScrollHorizontal(c).FillWidth().Scrollbars(false).Padding(4, 16, 10, 16).Children(func() {
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			v.renderPill(c, "全部", "", v.selectedSource == "", false, p)
-			for _, src := range v.sources {
-				label := src.DisplayName
-				if src.Status == store.SourceRevoked {
-					label += " · 失效"
+	spec := v.currentSortSpec()
+	sortIcon := icons.SortDesc
+	if spec.Direction == store.SortAsc {
+		sortIcon = icons.SortAsc
+	}
+	ui.Row(c).FillWidth().Padding(2, 16, 12, 16).AlignItems(ui.Center).Gap(8).Children(func() {
+		ui.ScrollHorizontal(c).Grow(1).Basis(0).Scrollbars(false).Children(func() {
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				v.renderPill(c, "全部", "", v.selectedSource == "", false, p)
+				for _, src := range v.sources {
+					label := src.DisplayName
+					if src.Status == store.SourceRevoked {
+						label += " · 失效"
+					}
+					v.renderPill(c, label, src.ID, v.selectedSource == src.ID, src.Status == store.SourceRevoked, p)
 				}
-				v.renderPill(c, label, src.ID, v.selectedSource == src.ID, src.Status == store.SourceRevoked, p)
-			}
+			})
 		})
+
+		if libraryIconButton(c, sortIcon, 32, 17, p.BgSurface, p.Border, p.TextPrimary, "排序").Clicked() {
+			v.sortSheetOpen = true
+		}
 	})
 }
 
@@ -392,8 +371,14 @@ func (v *View) renderPill(c *ui.Context, label, sourceID string, active, revoked
 	} else if revoked {
 		fg = p.Warning
 	}
-	if ui.Button(c.Key(uiKey{"pill", sourceID}), label).Height(32).PaddingX(14).Radius(16).
-		Background(bg).TextColor(fg).FontSize(13).Clicked() {
+	btn := ui.Button(c.Key(uiKey{"pill", sourceID}), label).Height(32).PaddingX(14).Radius(16).
+		Background(bg).TextColor(fg).FontSize(13)
+	if active {
+		btn.FontWeight(600)
+	} else {
+		btn.Border(1, p.Border)
+	}
+	if btn.Clicked() {
 		if v.selectedSource != sourceID {
 			v.selectedSource = sourceID
 			v.filteredDirty = true
@@ -402,41 +387,44 @@ func (v *View) renderPill(c *ui.Context, label, sourceID string, active, revoked
 }
 
 func (v *View) renderRevokedBanner(c *ui.Context, src store.Source, p theme.Palette) {
-	ui.Row(c).FillWidth().Margin(0, 16, 10, 16).Padding(12, 14).Radius(10).
+	ui.Row(c).FillWidth().Margin(0, 16, 10, 16).Padding(12, 14).Radius(12).
 		Background(p.BgSurface).Border(1, p.Warning).AlignItems(ui.Center).Gap(8).Children(func() {
 		ui.Column(c).Grow(1).Gap(2).Children(func() {
 			ui.Text(c, "访问权限已失效").FontSize(13).FontWeight(600).TextColor(p.Warning)
-			ui.Text(c, "请重新选择该来源以恢复访问，或将其从库中移除。").FontSize(12).TextColor(p.TextMuted)
+			ui.Text(c, "请重新授权该来源或将其从库中移除。").FontSize(12).TextColor(p.TextMuted)
 		})
 		if src.Kind == store.SourceFolder {
-			if ui.Button(c, "重新授权").Height(32).PaddingX(10).Radius(8).Background(p.BgElevated).TextColor(p.TextPrimary).FontSize(12).Clicked() {
+			if libraryIconButton(c, icons.Refresh, 32, 16, p.BgElevated, p.Border, p.TextPrimary, "重新授权").Clicked() {
 				v.startAddFolder(src.IncludeSubfolders)
 			}
 		} else {
-			if ui.Button(c, "重新授权").Height(32).PaddingX(10).Radius(8).Background(p.BgElevated).TextColor(p.TextPrimary).FontSize(12).Clicked() {
+			if libraryIconButton(c, icons.Refresh, 32, 16, p.BgElevated, p.Border, p.TextPrimary, "重新授权").Clicked() {
 				v.startOpenAlbumPicker()
 			}
 		}
-		if ui.Button(c, "移除").Height(32).PaddingX(10).Radius(8).Background(p.BgElevated).TextColor(p.Danger).FontSize(12).Clicked() {
+		if libraryIconButton(c, icons.Trash, 32, 16, p.BgElevated, p.Border, p.Danger, "移除").Clicked() {
 			v.removeSourceAsync(src.ID)
 		}
 	})
 }
 
 func (v *View) renderNoVideosState(c *ui.Context, p theme.Palette) {
-	ui.Column(c).FillWidth().Grow(1).Center().Padding(24).Gap(8).Children(func() {
-		ui.Text(c, "当前来源下暂无视频").FontSize(15).TextColor(p.TextPrimary)
-		ui.Text(c, "你可以点击顶部「+ 添加」加入其他文件夹或相册").FontSize(13).TextColor(p.TextMuted)
+	ui.Column(c).FillWidth().Grow(1).Center().Padding(24).Gap(10).Children(func() {
+		ui.Column(c).Size(56, 56).Radius(28).Background(p.BgSurface).Border(1, p.Border).Center().Children(func() {
+			ui.Icon(c, icons.Film).Size(24, 24).TextColor(p.TextMuted)
+		})
+		ui.Text(c, "当前来源下暂无视频").FontSize(15).FontWeight(600).TextColor(p.TextPrimary)
+		ui.Text(c, "点击右上角加号图标添加其他文件夹或相册").FontSize(13).TextColor(p.TextMuted).TextAlign(ui.Center)
 	})
 }
 
 func (v *View) renderVideoGrid(c *ui.Context, items []library.VideoItem, p theme.Palette) {
 	v.gridState.Key = func(i int) any { return items[i].ContentURI }
-	ui.GridView(c, &v.gridState, len(items), 156, 152, func(i int) {
+	ui.GridView(c, &v.gridState, len(items), 156, 160, func(i int) {
 		item := items[i]
-		card := ui.Column(c.Key(item.ContentURI)).Fill().Gap(6).Padding(4).Radius(10).Role(ui.RoleButton).Label(item.Title)
+		card := ui.Column(c.Key(item.ContentURI)).Fill().Gap(6).Padding(4).Radius(12).Role(ui.RoleButton).Label(item.Title)
 		card.Children(func() {
-			thumbBox := ui.Box(c).FillWidth().Height(96).Radius(10).Clip().Background(p.BgElevated).Border(1, p.Border)
+			thumbBox := ui.Box(c).FillWidth().Height(104).Radius(12).Clip().Background(p.BgElevated).Border(1, p.Border)
 			thumbBox.Children(func() {
 				var bmp *ui.Bitmap
 				if v.thumbs != nil {
@@ -446,19 +434,19 @@ func (v *View) renderVideoGrid(c *ui.Context, items []library.VideoItem, p theme
 					ui.Image(c, bmp).Fill().Fit(ui.Cover)
 				} else {
 					ui.Column(c).Fill().Center().Children(func() {
-						ui.Text(c, "VIDEO").FontSize(11).TextColor(p.TextMuted)
+						ui.Icon(c, icons.Film).Size(24, 24).TextColor(p.TextMuted.Alpha(0.5))
 					})
 				}
 				if dur := library.FormatDuration(item.DurationMS); dur != "" {
-					ui.Text(c, dur).Absolute().Right(6).Bottom(6).FontSize(11).
-						Padding(2, 6).Radius(4).Background(p.Scrim).TextColor(p.OnScrim)
+					ui.Text(c, dur).Absolute().Right(6).Bottom(6).FontSize(11).FontWeight(600).
+						Padding(2, 6).Radius(5).Background(p.Scrim).TextColor(p.OnScrim)
 				}
 				if item.HasProgress {
-					ui.Box(c).Absolute().Left(0).Right(0).Bottom(0).Height(2).Background(p.ProgressTrack)
-					ui.Box(c).Absolute().Left(0).Bottom(0).Height(2).WidthPercent(item.Progress * 100).Background(p.ProgressFill)
+					ui.Box(c).Absolute().Left(0).Right(0).Bottom(0).Height(3).Background(p.ProgressTrack)
+					ui.Box(c).Absolute().Left(0).Bottom(0).Height(3).WidthPercent(item.Progress * 100).Background(p.ProgressFill)
 				}
 			})
-			ui.Text(c, item.Title).FontSize(13).TextColor(p.TextPrimary).MaxLines(2).Ellipsis("...")
+			ui.Text(c, item.Title).FontSize(13).FontWeight(500).TextColor(p.TextPrimary).MaxLines(2).Ellipsis("...")
 		})
 		if card.Clicked() {
 			if v.OnOpenVideo != nil {
@@ -484,6 +472,9 @@ func (v *View) renderAddSourceSheet(c *ui.Context, p theme.Palette) {
 			if mobile.ListRow(c, mobile.RowOptions{
 				Title:    "选择本地文件夹",
 				Subtitle: "通过系统文件选择器授权单个文件夹",
+				Leading: func() {
+					ui.Icon(c, icons.Folder).Size(20, 20).TextColor(p.TextPrimary)
+				},
 			}).Clicked() {
 				v.addSourceOpen = false
 				v.startAddFolder(v.includeSubfolders)
@@ -497,6 +488,9 @@ func (v *View) renderAddSourceSheet(c *ui.Context, p theme.Palette) {
 			if mobile.ListRow(c, mobile.RowOptions{
 				Title:    "从系统相册挑选",
 				Subtitle: "仅添加你明确勾选的相册",
+				Leading: func() {
+					ui.Icon(c, icons.Film).Size(20, 20).TextColor(p.TextPrimary)
+				},
 			}).Clicked() {
 				v.addSourceOpen = false
 				v.startOpenAlbumPicker()
@@ -516,7 +510,7 @@ func (v *View) renderAlbumPickerSheet(c *ui.Context, p theme.Palette) {
 		ui.Column(c).Fill().Padding(8, 16, 16, 16).Gap(10).Children(func() {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
 				ui.Text(c, "从系统相册挑选").FontSize(17).Bold().TextColor(p.TextPrimary).Grow(1)
-				if ui.Button(c, "取消").FontSize(13).Background(p.BgElevated).TextColor(p.TextMuted).Clicked() {
+				if libraryIconButton(c, icons.Close, 32, 16, p.BgElevated, p.Border, p.TextMuted, "取消").Clicked() {
 					v.albumSheetOpen = false
 				}
 			})
@@ -547,21 +541,15 @@ func (v *View) renderAlbumPickerSheet(c *ui.Context, p theme.Palette) {
 						ui.Column(c).FillWidth().Gap(4).Children(func() {
 							for _, cand := range v.albumCandidates {
 								checked := v.albumSelected[cand.BucketID]
-								mark := "○"
-								if cand.AlreadyAdded {
-									mark = "已添加"
-								} else if checked {
-									mark = "✓"
-								}
 								row := mobile.ListRow(c.Key(uiKey{"album", cand.BucketID}), mobile.RowOptions{
 									Title:    cand.DisplayName,
 									Subtitle: fmt.Sprintf("%d 个视频", cand.VideoCount),
 									Trailing: func() {
-										fg := p.TextMuted
-										if checked {
-											fg = p.Accent
+										if cand.AlreadyAdded {
+											ui.Text(c, "已添加").FontSize(12).TextColor(p.TextMuted)
+										} else if checked {
+											ui.Icon(c, icons.Check).Size(18, 18).TextColor(p.Accent)
 										}
-										ui.Text(c, mark).FontSize(14).TextColor(fg)
 									},
 								})
 								if row.Clicked() && !cand.AlreadyAdded {
@@ -581,6 +569,104 @@ func (v *View) renderAlbumPickerSheet(c *ui.Context, p theme.Palette) {
 					}
 				}
 			}
+		})
+	})
+}
+
+func (v *View) renderSortSheet(c *ui.Context, p theme.Palette) {
+	sheet.Show(c, &v.sortSheetOpen, sheet.Options{
+		HeightFraction: 0.54,
+		Background:     p.BgSurface,
+		Border:         p.Border,
+		Grabber:        p.TextMuted.Alpha(0.35),
+		Label:          "排序方式",
+	}, func() {
+		spec := v.currentSortSpec()
+		ui.Scroll(c).Fill().Padding(8, 16, 20, 16).Children(func() {
+			ui.Column(c).FillWidth().Gap(12).Children(func() {
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+					ui.Text(c, "排序方式").FontSize(17).Bold().TextColor(p.TextPrimary).Grow(1)
+					if libraryIconButton(c, icons.Close, 32, 16, p.BgElevated, p.Border, p.TextMuted, "关闭排序").Clicked() {
+						v.sortSheetOpen = false
+					}
+				})
+
+				ui.Row(c).FillWidth().Gap(8).Children(func() {
+					dirOptions := []struct {
+						dir   store.SortDirection
+						label string
+						icon  *ui.SVG
+					}{
+						{store.SortAsc, "正序", icons.ArrowUp},
+						{store.SortDesc, "倒序", icons.ArrowDown},
+					}
+					for _, opt := range dirOptions {
+						active := spec.Direction == opt.dir
+						bg := p.BgElevated
+						fg := p.TextPrimary
+						if active {
+							bg = p.Accent
+							fg = p.AccentText
+						}
+						btn := ui.ButtonBase(c.Key(uiKey{"sortdir", opt.dir})).
+							Grow(1).Height(38).Radius(10).
+							Background(bg).TextColor(fg).Label(opt.label)
+						if !active {
+							btn.Border(1, p.Border)
+						}
+						btn.Children(func() {
+							ui.Row(c).Fill().Center().Gap(6).Children(func() {
+								ui.Icon(c, opt.icon).Size(16, 16)
+								ui.Text(c, opt.label).FontSize(14).FontWeight(600).TextColor(fg)
+							})
+						})
+						if btn.Clicked() && spec.Direction != opt.dir {
+							v.prefs.SortField = spec.Field
+							v.prefs.SortDirection = opt.dir
+							v.filteredDirty = true
+							v.savePreferencesAsync()
+						}
+					}
+				})
+
+				fields := []struct {
+					field store.SortField
+					title string
+					icon  *ui.SVG
+				}{
+					{store.SortByModified, "修改时间", icons.Clock},
+					{store.SortByTitle, "文件名称", icons.TextLines},
+					{store.SortByDuration, "视频时长", icons.Film},
+					{store.SortBySize, "文件大小", icons.HardDrive},
+				}
+				ui.Column(c).FillWidth().Gap(2).Children(func() {
+					for _, item := range fields {
+						active := spec.Field == item.field
+						iconColor := p.TextMuted
+						if active {
+							iconColor = p.Accent
+						}
+						f := item.field
+						row := mobile.ListRow(c.Key(uiKey{"sortfield", f}), mobile.RowOptions{
+							Title: item.title,
+							Leading: func() {
+								ui.Icon(c, item.icon).Size(18, 18).TextColor(iconColor)
+							},
+							Trailing: func() {
+								if active {
+									ui.Icon(c, icons.Check).Size(18, 18).TextColor(p.Accent)
+								}
+							},
+						})
+						if row.Clicked() && spec.Field != f {
+							v.prefs.SortField = f
+							v.prefs.SortDirection = spec.Direction
+							v.filteredDirty = true
+							v.savePreferencesAsync()
+						}
+					}
+				})
+			})
 		})
 	})
 }
@@ -680,8 +766,10 @@ func (v *View) renderSettingsSheet(c *ui.Context, p theme.Palette) {
 					} else {
 						for _, src := range v.sources {
 							kindLabel := "文件夹"
+							srcIcon := icons.Folder
 							if src.Kind == store.SourceAlbum {
 								kindLabel = "相册"
+								srcIcon = icons.Film
 							}
 							if src.Status == store.SourceRevoked {
 								kindLabel += " · 已失效"
@@ -690,9 +778,11 @@ func (v *View) renderSettingsSheet(c *ui.Context, p theme.Palette) {
 							mobile.ListRow(c.Key(uiKey{"src", srcID}), mobile.RowOptions{
 								Title:    src.DisplayName,
 								Subtitle: kindLabel,
+								Leading: func() {
+									ui.Icon(c, srcIcon).Size(18, 18).TextColor(p.TextMuted)
+								},
 								Trailing: func() {
-									if ui.Button(c.Key(uiKey{"rm", srcID}), "移除").Height(30).PaddingX(10).Radius(8).
-										Background(p.BgElevated).TextColor(p.Danger).FontSize(12).Clicked() {
+									if libraryIconButton(c.Key(uiKey{"rm", srcID}), icons.Trash, 32, 16, p.BgElevated, p.Border, p.Danger, "移除").Clicked() {
 										v.removeSourceAsync(srcID)
 									}
 								},

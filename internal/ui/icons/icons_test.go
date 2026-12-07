@@ -31,6 +31,21 @@ func TestAllIconsValidAndRenderable(t *testing.T) {
 		{"FastForward", FastForward},
 		{"Close", Close},
 		{"Check", Check},
+		{"Plus", Plus},
+		{"Refresh", Refresh},
+		{"Settings", Settings},
+		{"SortAsc", SortAsc},
+		{"SortDesc", SortDesc},
+		{"ArrowUp", ArrowUp},
+		{"ArrowDown", ArrowDown},
+		{"Trash", Trash},
+		{"Folder", Folder},
+		{"Film", Film},
+		{"Clock", Clock},
+		{"TextLines", TextLines},
+		{"HardDrive", HardDrive},
+		{"Headphones", Headphones},
+		{"HeadphonesOff", HeadphonesOff},
 	}
 
 	for _, tc := range all {

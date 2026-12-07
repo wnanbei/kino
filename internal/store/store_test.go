@@ -33,7 +33,7 @@ func runRepositoryTests(t *testing.T, repo Repository) {
 	if err != nil {
 		t.Fatalf("GetPreferences default: %v", err)
 	}
-	if prefs.SeekStepSec != 10 || !prefs.BackgroundPlay || !prefs.CenterDoubleTapToggle || prefs.EndBehavior != EndBehaviorNext || prefs.ThemeMode != ThemeSystem {
+	if prefs.SeekStepSec != 10 || !prefs.BackgroundPlay || !prefs.CenterDoubleTapToggle || prefs.EndBehavior != EndBehaviorNext || prefs.ThemeMode != ThemeSystem || prefs.SortField != SortByModified || prefs.SortDirection != SortDesc {
 		t.Fatalf("unexpected default prefs: %+v", prefs)
 	}
 
@@ -45,6 +45,8 @@ func runRepositoryTests(t *testing.T, repo Repository) {
 		DefaultRate:           1.25,
 		EndBehavior:           EndBehaviorShuffle,
 		ThemeMode:             ThemeLight,
+		SortField:             SortBySize,
+		SortDirection:         SortAsc,
 	}
 	if err := repo.SavePreferences(ctx, wantPrefs); err != nil {
 		t.Fatalf("SavePreferences: %v", err)

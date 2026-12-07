@@ -22,6 +22,7 @@ type stubBackend struct {
 	pauses  int
 	rates   []float64
 	scales  []player.ScaleMode
+	bgPlays []bool
 	stopped int
 }
 
@@ -67,8 +68,13 @@ func (b *stubBackend) SetScaleMode(_ context.Context, m player.ScaleMode) error 
 	return nil
 }
 
-func (b *stubBackend) SetSeekStep(context.Context, int) error        { return nil }
-func (b *stubBackend) SetBackgroundPlay(context.Context, bool) error { return nil }
+func (b *stubBackend) SetSeekStep(context.Context, int) error { return nil }
+func (b *stubBackend) SetBackgroundPlay(_ context.Context, enabled bool) error {
+	b.mu.Lock()
+	b.bgPlays = append(b.bgPlays, enabled)
+	b.mu.Unlock()
+	return nil
+}
 func (b *stubBackend) OnAppBackground(context.Context) error         { return nil }
 func (b *stubBackend) OnAppForeground(context.Context) error         { return nil }
 func (b *stubBackend) Stop(context.Context) error {
@@ -475,5 +481,75 @@ func TestPlayerViewPlaybackModeSheet(t *testing.T) {
 	settlePlayerSheet(tt)
 	if _, ok := tt.Find("随机"); !ok {
 		t.Fatalf("expected HUD mode icon label updated to 随机")
+	}
+}
+
+func TestPlayerViewBackgroundPlayQuickToggle(t *testing.T) {
+	ctx := context.Background()
+	repo := store.NewMemoryStore()
+	be := &stubBackend{}
+	ctrl := player.NewController(repo, be, nil)
+
+	v1 := library.VideoItem{Video: store.Video{ContentURI: "u1", Title: "bg.mp4", DurationMS: 60000}}
+	_ = ctrl.Open(ctx, v1, []library.VideoItem{v1})
+	ctrl.HandleBackendState(ctx, player.BackendState{Ready: true, Playing: true, PositionMS: 5000, DurationMS: 60000, Rate: 1.0})
+
+	pv := NewView(ctrl)
+	tt := ui.NewTester(pv.View, 400, 800)
+	pv.ResetForOpen(tt.Now())
+	tt.Frame()
+
+	// Default is BackgroundPlay=true -> button label is "后台播放：开".
+	if _, ok := tt.Find("后台播放：开"); !ok {
+		t.Fatalf("expected 后台播放：开 button in HUD")
+	}
+
+	// Click to disable background playback.
+	if err := tt.Click("后台播放：开"); err != nil {
+		t.Fatalf("Click 后台播放：开: %v", err)
+	}
+	waitUntil(t, func() bool {
+		be.mu.Lock()
+		defer be.mu.Unlock()
+		return len(be.bgPlays) == 1 && !be.bgPlays[0]
+	})
+	tt.Frame()
+
+	if ctrl.Snapshot().Preferences.BackgroundPlay {
+		t.Fatalf("expected BackgroundPlay=false in controller")
+	}
+	saved, _ := repo.GetPreferences(ctx)
+	if saved.BackgroundPlay {
+		t.Fatalf("expected BackgroundPlay=false persisted in repo")
+	}
+	if _, ok := tt.Find("后台播放：关"); !ok {
+		t.Fatalf("expected button label updated to 后台播放：关")
+	}
+	if !slices.Contains(tt.Texts(), "后台播放已关闭") {
+		t.Fatalf("expected toast 后台播放已关闭 in %v", tt.Texts())
+	}
+
+	// Toast auto-hides after toastDuration.
+	tt.Advance(toastDuration)
+	tt.Frame()
+	if slices.Contains(tt.Texts(), "后台播放已关闭") {
+		t.Fatalf("expected toast auto-hidden after %v", toastDuration)
+	}
+
+	// Click again to re-enable background playback.
+	if err := tt.Click("后台播放：关"); err != nil {
+		t.Fatalf("Click 后台播放：关: %v", err)
+	}
+	waitUntil(t, func() bool {
+		be.mu.Lock()
+		defer be.mu.Unlock()
+		return len(be.bgPlays) == 2 && be.bgPlays[1]
+	})
+	tt.Frame()
+	if _, ok := tt.Find("后台播放：开"); !ok {
+		t.Fatalf("expected button label updated back to 后台播放：开")
+	}
+	if !slices.Contains(tt.Texts(), "后台播放已开启") {
+		t.Fatalf("expected toast 后台播放已开启 in %v", tt.Texts())
 	}
 }

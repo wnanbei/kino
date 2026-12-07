@@ -1,9 +1,13 @@
 package dev.mygo
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import org.json.JSONObject
 
 class AndroidPlaybackPlugin : MyGoPlugin {
+    private var notificationPermissionRequested = false
     init {
         PluginHost.registerView("kinoplayer") { context, _, _ ->
             KinoVideoTextureView(context)
@@ -36,6 +40,9 @@ class AndroidPlaybackPlugin : MyGoPlugin {
                     backgroundPlay = args.optBoolean("backgroundPlay", true)
                 )
                 KinoPlaybackEngine.open(PluginHost.context, openArgs)
+                if (openArgs.backgroundPlay) {
+                    maybeRequestNotificationPermission()
+                }
                 reply.success(null)
             }
             "play" -> {
@@ -63,7 +70,11 @@ class AndroidPlaybackPlugin : MyGoPlugin {
                 reply.success(null)
             }
             "setBackgroundPlay" -> {
-                KinoPlaybackEngine.updateBackgroundPlay(args.optBoolean("enabled", true))
+                val enabled = args.optBoolean("enabled", true)
+                KinoPlaybackEngine.updateBackgroundPlay(enabled)
+                if (enabled) {
+                    maybeRequestNotificationPermission()
+                }
                 reply.success(null)
             }
             "onBackground" -> {
@@ -80,5 +91,16 @@ class AndroidPlaybackPlugin : MyGoPlugin {
             }
             else -> reply.failure(PluginFailure("NoMethod", method))
         }
+    }
+
+    private fun maybeRequestNotificationPermission() {
+        if (notificationPermissionRequested || Build.VERSION.SDK_INT < 33) return
+        val ctx = PluginHost.context
+        if (ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) {
+            notificationPermissionRequested = true
+            return
+        }
+        notificationPermissionRequested = true
+        PluginHost.requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS)) { _ -> }
     }
 }

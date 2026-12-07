@@ -17,7 +17,10 @@ import (
 	"github.com/wnanbei/kino/internal/ui/theme"
 )
 
-const hudAutoHideDelay = 3 * time.Second
+const (
+	hudAutoHideDelay = 3 * time.Second
+	toastDuration    = 1600 * time.Millisecond
+)
 
 type pendingTouch struct {
 	phase player.TouchPhase
@@ -39,6 +42,8 @@ type View struct {
 	unlockHideAt     time.Time
 	speedOpen        bool
 	modeOpen         bool
+	toastText        string
+	toastHideAt      time.Time
 
 	scrubbing bool
 	scrubVal  float64
@@ -72,6 +77,8 @@ func (v *View) ResetForOpen(now time.Time) {
 	v.unlockBtnVisible = false
 	v.speedOpen = false
 	v.modeOpen = false
+	v.toastText = ""
+	v.toastHideAt = time.Time{}
 	v.scrubbing = false
 	v.pointerDown = false
 	v.pointerUpReal = false
@@ -148,6 +155,9 @@ func (v *View) View(c *ui.Context) {
 			v.renderLockedOverlay(c, now, top, right, left, p)
 		} else if v.hudVisible {
 			v.renderHUD(c, now, snap, top, right, bottom, left, p)
+		}
+		if v.toastText != "" && !v.locked {
+			v.renderToast(c, top, right, left, p)
 		}
 	})
 
@@ -308,6 +318,28 @@ func (v *View) renderHUD(c *ui.Context, now time.Time, snap player.Snapshot, top
 
 		ui.Text(c, snap.Item.Title).FontSize(15).FontWeight(600).TextColor(pal.TextPrimary).
 			Grow(1).MaxLines(1).Ellipsis("...")
+
+		bgIcon := icons.HeadphonesOff
+		bgBtnColor := ui.RGBA(255, 255, 255, 0.14)
+		bgFgColor := pal.TextMuted
+		bgLabel := "后台播放：关"
+		if snap.Preferences.BackgroundPlay {
+			bgIcon = icons.Headphones
+			bgBtnColor = pal.Accent
+			bgFgColor = pal.AccentText
+			bgLabel = "后台播放：开"
+		}
+		if playerIconButton(c, bgIcon, 34, 18, bgBtnColor, bgFgColor, bgLabel).Clicked() {
+			nextBg := !snap.Preferences.BackgroundPlay
+			v.resetHUDTimer(now)
+			if nextBg {
+				v.toastText = "后台播放已开启"
+			} else {
+				v.toastText = "后台播放已关闭"
+			}
+			v.toastHideAt = now.Add(toastDuration)
+			v.setBackgroundPlayAsync(nextBg)
+		}
 
 		scaleIcon := icons.ScaleContain
 		scaleLabel := "适应"
@@ -554,6 +586,18 @@ func (v *View) renderModeSheet(c *ui.Context, now time.Time, snap player.Snapsho
 	})
 }
 
+func (v *View) renderToast(c *ui.Context, top, right, left float32, pal theme.Palette) {
+	ui.Row(c).Absolute().Left(left + 16).Right(right + 16).Top(top + 60).Justify(ui.Center).Children(func() {
+		ui.Row(c).Padding(6, 14).Radius(16).
+			Background(ui.RGBA(24, 24, 27, 0.88)).
+			Border(1, ui.RGBA(255, 255, 255, 0.12)).
+			AlignItems(ui.Center).
+			Children(func() {
+				ui.Text(c, v.toastText).FontSize(12).FontWeight(600).TextColor(pal.TextPrimary)
+			})
+	})
+}
+
 func playbackModeVisual(mode store.EndBehavior) (*ui.SVG, string) {
 	switch mode {
 	case store.EndBehaviorLoop:
@@ -630,6 +674,15 @@ func (v *View) scheduleTimers(c *ui.Context, now time.Time) {
 			c.After(v.unlockHideAt.Sub(now))
 		}
 	}
+
+	if v.toastText != "" {
+		if !now.Before(v.toastHideAt) {
+			v.toastText = ""
+			c.Invalidate()
+		} else {
+			c.After(v.toastHideAt.Sub(now))
+		}
+	}
 }
 
 func (v *View) resetHUDTimer(now time.Time) {
@@ -672,6 +725,10 @@ func (v *View) setRateAsync(rate float64) {
 
 func (v *View) setPlaybackModeAsync(mode store.EndBehavior) {
 	v.triggerAsync(func() { _ = v.ctrl.SetPlaybackMode(context.Background(), mode) })
+}
+
+func (v *View) setBackgroundPlayAsync(enabled bool) {
+	v.triggerAsync(func() { _ = v.ctrl.SetBackgroundPlay(context.Background(), enabled) })
 }
 
 func (v *View) toggleScaleModeAsync() {

@@ -233,24 +233,54 @@ func TestAddFolderAndIncrementalDiffAndRevocation(t *testing.T) {
 
 func TestFilterAndSortAndFormatDuration(t *testing.T) {
 	videos := []store.Video{
-		{ID: "1", SourceID: "s1", ContentURI: "u1", Title: "zeta.mp4", DurationMS: 100000, ModifiedAt: 100},
-		{ID: "2", SourceID: "s2", ContentURI: "u2", Title: "Alpha.mp4", DurationMS: 50000, ModifiedAt: 200},
-		{ID: "3", SourceID: "s1", ContentURI: "u3", Title: "beta.mp4", DurationMS: 20000, ModifiedAt: 300},
+		{ID: "1", SourceID: "s1", ContentURI: "u1", Title: "zeta.mp4", DurationMS: 100000, SizeBytes: 500, ModifiedAt: 100},
+		{ID: "2", SourceID: "s2", ContentURI: "u2", Title: "Alpha.mp4", DurationMS: 50000, SizeBytes: 300, ModifiedAt: 200},
+		{ID: "3", SourceID: "s1", ContentURI: "u3", Title: "beta.mp4", DurationMS: 20000, SizeBytes: 900, ModifiedAt: 300},
+		{ID: "4", SourceID: "s1", ContentURI: "u4", Title: "gamma.mp4", DurationMS: 60000, SizeBytes: 100, ModifiedAt: 250},
 	}
 	playback := map[string]store.PlaybackState{
 		"u1": {ContentURI: "u1", PositionMS: 25000, DurationMS: 100000},
 		"u3": {ContentURI: "u3", PositionMS: 20000, DurationMS: 20000, Completed: true},
 	}
 
-	filtered := FilterAndSortVideos(videos, playback, "s1", SortTitleAsc)
-	if len(filtered) != 2 || filtered[0].Title != "beta.mp4" || filtered[1].Title != "zeta.mp4" {
-		t.Fatalf("unexpected filtered/sorted videos: %+v", filtered)
+	filtered := FilterAndSortVideos(videos, playback, "s1", SortSpec{Field: store.SortByTitle, Direction: store.SortAsc})
+	if len(filtered) != 3 || filtered[0].Title != "beta.mp4" || filtered[1].Title != "gamma.mp4" || filtered[2].Title != "zeta.mp4" {
+		t.Fatalf("unexpected title asc videos: %+v", filtered)
 	}
 	if filtered[0].HasProgress {
 		t.Fatalf("completed video should not show resume bar")
 	}
-	if !filtered[1].HasProgress || filtered[1].Progress != 0.25 {
-		t.Fatalf("expected 0.25 progress on u1, got Has=%v P=%v", filtered[1].HasProgress, filtered[1].Progress)
+	if !filtered[2].HasProgress || filtered[2].Progress != 0.25 {
+		t.Fatalf("expected 0.25 progress on u1, got Has=%v P=%v", filtered[2].HasProgress, filtered[2].Progress)
+	}
+
+	cases := []struct {
+		name string
+		spec SortSpec
+		want []string
+	}{
+		{"default empty spec", SortSpec{}, []string{"beta.mp4", "gamma.mp4", "Alpha.mp4", "zeta.mp4"}},
+		{"modified desc", SortSpec{Field: store.SortByModified, Direction: store.SortDesc}, []string{"beta.mp4", "gamma.mp4", "Alpha.mp4", "zeta.mp4"}},
+		{"modified asc", SortSpec{Field: store.SortByModified, Direction: store.SortAsc}, []string{"zeta.mp4", "Alpha.mp4", "gamma.mp4", "beta.mp4"}},
+		{"title asc", SortSpec{Field: store.SortByTitle, Direction: store.SortAsc}, []string{"Alpha.mp4", "beta.mp4", "gamma.mp4", "zeta.mp4"}},
+		{"title desc", SortSpec{Field: store.SortByTitle, Direction: store.SortDesc}, []string{"zeta.mp4", "gamma.mp4", "beta.mp4", "Alpha.mp4"}},
+		{"duration asc", SortSpec{Field: store.SortByDuration, Direction: store.SortAsc}, []string{"beta.mp4", "Alpha.mp4", "gamma.mp4", "zeta.mp4"}},
+		{"duration desc", SortSpec{Field: store.SortByDuration, Direction: store.SortDesc}, []string{"zeta.mp4", "gamma.mp4", "Alpha.mp4", "beta.mp4"}},
+		{"size asc", SortSpec{Field: store.SortBySize, Direction: store.SortAsc}, []string{"gamma.mp4", "Alpha.mp4", "zeta.mp4", "beta.mp4"}},
+		{"size desc", SortSpec{Field: store.SortBySize, Direction: store.SortDesc}, []string{"beta.mp4", "zeta.mp4", "Alpha.mp4", "gamma.mp4"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := FilterAndSortVideos(videos, playback, "", tc.spec)
+			if len(got) != len(tc.want) {
+				t.Fatalf("len=%d want %d", len(got), len(tc.want))
+			}
+			for i, w := range tc.want {
+				if got[i].Title != w {
+					t.Fatalf("idx %d got %s want %s (all=%v)", i, got[i].Title, w, got)
+				}
+			}
+		})
 	}
 
 	if got := FormatDuration(0); got != "" {

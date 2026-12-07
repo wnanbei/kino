@@ -11,6 +11,7 @@ import android.os.Looper
 import android.view.Surface
 import android.view.TextureView
 import androidx.annotation.OptIn
+import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -112,7 +113,7 @@ internal object KinoPlaybackEngine {
     var scaleMode: String = "contain"
     var videoWidth: Int = 0
     var videoHeight: Int = 0
-    var surfaceDetachedForBg: Boolean = false
+    var appInBackground: Boolean = false
     var lastError: String = ""
 
     private val tickRunnable = object : Runnable {
@@ -132,7 +133,6 @@ internal object KinoPlaybackEngine {
         backgroundPlay = args.backgroundPlay
         hasNext = args.hasNext
         hasPrev = args.hasPrev
-        surfaceDetachedForBg = false
 
         val svcIntent = Intent(ctx, KinoPlaybackService::class.java)
         try {
@@ -172,7 +172,14 @@ internal object KinoPlaybackEngine {
         p.setMediaItem(item, args.startPosMs.coerceAtLeast(0L))
         p.prepare()
         p.playWhenReady = args.autoPlay
-        attachCurrentSurface()
+        if (!appInBackground) {
+            attachCurrentSurface()
+        } else {
+            p.clearVideoSurface()
+        }
+        if (args.autoPlay) {
+            service?.ensureForegroundIfPlaying()
+        }
         emitState()
         restartTicker()
     }
@@ -223,36 +230,52 @@ internal object KinoPlaybackEngine {
 
     fun updateBackgroundPlay(enabled: Boolean) {
         backgroundPlay = enabled
+        if (enabled) {
+            service?.ensureForegroundIfPlaying()
+        }
     }
 
     fun onBackground() {
-        surfaceDetachedForBg = true
+        appInBackground = true
         player?.clearVideoSurface()
+        if (backgroundPlay) {
+            service?.ensureForegroundIfPlaying()
+        } else {
+            pause()
+        }
     }
 
     fun onForeground() {
-        surfaceDetachedForBg = false
+        appInBackground = false
         attachCurrentSurface()
     }
 
     fun stop(ctx: Context) {
         pendingOpen = null
+        appInBackground = false
         stopTicker()
-        player?.let {
-            it.playWhenReady = false
-            it.stop()
-            it.clearMediaItems()
-            it.clearVideoSurface()
+        val svc = service
+        if (svc != null) {
+            svc.shutdownAndStop()
+        } else {
+            player?.let {
+                it.playWhenReady = false
+                it.stop()
+                it.clearMediaItems()
+                it.clearVideoSurface()
+            }
+            ctx.stopService(Intent(ctx, KinoPlaybackService::class.java))
         }
-        service?.stopSelf()
-        ctx.stopService(Intent(ctx, KinoPlaybackService::class.java))
         emitState()
     }
 
     fun attachSurfaceView(view: KinoVideoTextureView) {
         activeView = view
-        if (!surfaceDetachedForBg) {
-            player?.setVideoSurface(view.currentSurface())
+        if (!appInBackground) {
+            val s = view.currentSurface()
+            if (s != null) {
+                player?.setVideoSurface(s)
+            }
         }
         updateTransform(view)
     }
@@ -266,7 +289,8 @@ internal object KinoPlaybackEngine {
 
     private fun attachCurrentSurface() {
         val v = activeView ?: return
-        player?.setVideoSurface(v.currentSurface())
+        val s = v.currentSurface() ?: return
+        player?.setVideoSurface(s)
         updateTransform(v)
     }
 
@@ -334,6 +358,9 @@ internal object KinoPlaybackEngine {
 }
 
 class KinoPlaybackService : MediaSessionService() {
+    private var ownPlayer: ExoPlayer? = null
+    private var ownSession: MediaSession? = null
+
     @OptIn(UnstableApi::class)
     override fun onCreate() {
         super.onCreate()
@@ -361,6 +388,7 @@ class KinoPlaybackService : MediaSessionService() {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 KinoPlaybackEngine.emitState()
                 if (isPlaying) {
+                    ensureForegroundIfPlaying()
                     KinoPlaybackEngine.restartTicker()
                 } else {
                     KinoPlaybackEngine.stopTicker()
@@ -382,6 +410,10 @@ class KinoPlaybackService : MediaSessionService() {
         })
 
         val forwarding = object : ForwardingPlayer(exo) {
+            override fun isCommandAvailable(command: Int): Boolean {
+                return getAvailableCommands().contains(command)
+            }
+
             override fun getAvailableCommands(): Player.Commands {
                 val builder = super.getAvailableCommands().buildUpon()
                 if (KinoPlaybackEngine.hasNext) builder.add(COMMAND_SEEK_TO_NEXT) else builder.remove(COMMAND_SEEK_TO_NEXT)
@@ -432,6 +464,8 @@ class KinoPlaybackService : MediaSessionService() {
             .setSessionActivity(sessionActivity)
             .build()
 
+        ownPlayer = exo
+        ownSession = mediaSession
         KinoPlaybackEngine.player = exo
         KinoPlaybackEngine.session = mediaSession
         addSession(mediaSession)
@@ -442,27 +476,68 @@ class KinoPlaybackService : MediaSessionService() {
         }
     }
 
+    @OptIn(UnstableApi::class)
+    fun ensureForegroundIfPlaying() {
+        val p = ownPlayer ?: return
+        val s = ownSession ?: return
+        val st = p.playbackState
+        if (p.playWhenReady && (st == Player.STATE_READY || st == Player.STATE_BUFFERING)) {
+            onUpdateNotification(s, true)
+        }
+    }
+
+    fun shutdownAndStop() {
+        KinoPlaybackEngine.stopTicker()
+        ownPlayer?.let { p ->
+            p.playWhenReady = false
+            p.stop()
+            p.clearMediaItems()
+            p.clearVideoSurface()
+            p.release()
+        }
+        ownPlayer = null
+        ownSession?.let { s ->
+            removeSession(s)
+            s.release()
+        }
+        ownSession = null
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        if (KinoPlaybackEngine.service === this) {
+            KinoPlaybackEngine.player = null
+            KinoPlaybackEngine.session = null
+            KinoPlaybackEngine.service = null
+        }
+        stopSelf()
+    }
+
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? {
-        return KinoPlaybackEngine.session
+        return ownSession
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        val p = KinoPlaybackEngine.player
+        val p = ownPlayer
         if (p == null || !p.playWhenReady || !KinoPlaybackEngine.backgroundPlay) {
-            stopSelf()
+            shutdownAndStop()
         }
     }
 
     override fun onDestroy() {
         KinoPlaybackEngine.stopTicker()
-        KinoPlaybackEngine.session?.let {
-            removeSession(it)
-            it.release()
+        ownSession?.let { s ->
+            removeSession(s)
+            s.release()
         }
-        KinoPlaybackEngine.session = null
-        KinoPlaybackEngine.player?.release()
-        KinoPlaybackEngine.player = null
-        KinoPlaybackEngine.service = null
+        ownSession = null
+        ownPlayer?.let { p ->
+            p.clearVideoSurface()
+            p.release()
+        }
+        ownPlayer = null
+        if (KinoPlaybackEngine.service === this) {
+            KinoPlaybackEngine.session = null
+            KinoPlaybackEngine.player = null
+            KinoPlaybackEngine.service = null
+        }
         super.onDestroy()
     }
 }
