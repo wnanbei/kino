@@ -52,6 +52,17 @@ func (w androidWindowControl) SetImmersive(ctx context.Context, on bool) error {
 	return androidmedia.SetImmersive(ctx, on)
 }
 
+type androidFileDeleter struct {
+	available bool
+}
+
+func (d androidFileDeleter) DeleteVideo(ctx context.Context, contentURI string) (bool, error) {
+	if !d.available {
+		return false, nil
+	}
+	return androidmedia.DeleteVideo(ctx, contentURI)
+}
+
 func openRepository(ctx context.Context) store.Repository {
 	dir, err := mygo.App.Path(mygo.PathUserData)
 	if err == nil && dir != "" {
@@ -145,6 +156,7 @@ func main() {
 		winCtrl = androidWindowControl{available: mobileAvailable}
 
 		plyCtrl = player.NewController(repo, backend, winCtrl)
+		plyCtrl.SetDeleter(androidFileDeleter{available: mobileAvailable})
 		plyView = playerui.NewView(plyCtrl)
 
 		thumbs = libraryui.NewThumbManager(svc, provider, func(uri, thumbPath string, meta androidmedia.VideoMetadata) {

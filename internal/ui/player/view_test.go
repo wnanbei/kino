@@ -3,6 +3,7 @@ package player
 import (
 	"context"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/wnanbei/kino/internal/library"
 	"github.com/wnanbei/kino/internal/player"
 	"github.com/wnanbei/kino/internal/store"
+	"github.com/wnanbei/kino/plugins/androidmedia"
 )
 
 type stubBackend struct {
@@ -340,17 +342,43 @@ func TestPlayerViewLockAndControls(t *testing.T) {
 		t.Fatalf("Click 播放倍速: %v", err)
 	}
 	settlePlayerSheet(tt)
-	if err := tt.Click("1.5x"); err != nil {
-		t.Fatalf("Click 1.5x: %v", err)
+	for _, label := range []string{"0.75x", "1.25x"} {
+		rect, ok := tt.Find(label)
+		if !ok {
+			t.Fatalf("expected speed option %q in sheet", label)
+		}
+		if rect.W < 80 {
+			t.Fatalf("expected speed option %q width >= 80dp, got %+v", label, rect)
+		}
+	}
+	if err := tt.Click("0.75x"); err != nil {
+		t.Fatalf("Click 0.75x: %v", err)
 	}
 	waitUntil(t, func() bool {
 		be.mu.Lock()
 		defer be.mu.Unlock()
-		return len(be.rates) == 1 && be.rates[0] == 1.5
+		return len(be.rates) == 1 && be.rates[0] == 0.75
 	})
 	settlePlayerSheet(tt)
-	if !slices.Contains(tt.Texts(), "1.5x") {
-		t.Fatalf("expected speed badge updated to 1.5x, got %v", tt.Texts())
+	if !slices.Contains(tt.Texts(), "0.75x") {
+		t.Fatalf("expected speed badge updated to 0.75x, got %v", tt.Texts())
+	}
+
+	if err := tt.Click("播放倍速"); err != nil {
+		t.Fatalf("Click 播放倍速: %v", err)
+	}
+	settlePlayerSheet(tt)
+	if err := tt.Click("1.25x"); err != nil {
+		t.Fatalf("Click 1.25x: %v", err)
+	}
+	waitUntil(t, func() bool {
+		be.mu.Lock()
+		defer be.mu.Unlock()
+		return len(be.rates) == 2 && be.rates[1] == 1.25
+	})
+	settlePlayerSheet(tt)
+	if !slices.Contains(tt.Texts(), "1.25x") {
+		t.Fatalf("expected speed badge updated to 1.25x, got %v", tt.Texts())
 	}
 
 	// Slider scrubbing via 进度条 updates seek position on release.
@@ -552,4 +580,146 @@ func TestPlayerViewBackgroundPlayQuickToggle(t *testing.T) {
 	if !slices.Contains(tt.Texts(), "后台播放已开启") {
 		t.Fatalf("expected toast 后台播放已开启 in %v", tt.Texts())
 	}
+}
+
+type viewStubDeleter struct {
+	mu  sync.Mutex
+	res bool
+	err error
+}
+
+func (d *viewStubDeleter) DeleteVideo(_ context.Context, _ string) (bool, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.res, d.err
+}
+
+func TestPlayerViewLongTitleDoesNotSqueezeControls(t *testing.T) {
+	ctx := context.Background()
+	repo := store.NewMemoryStore()
+	be := &stubBackend{}
+	ctrl := player.NewController(repo, be, nil)
+
+	longTitle := strings.Repeat("VeryLongVideoFileName_", 6) + "2026.mp4"
+	v1 := library.VideoItem{Video: store.Video{ContentURI: "u1", Title: longTitle, DurationMS: 60000}}
+	_ = ctrl.Open(ctx, v1, []library.VideoItem{v1})
+	ctrl.HandleBackendState(ctx, player.BackendState{Ready: true, Playing: true, PositionMS: 5000, DurationMS: 60000, Rate: 0.75})
+
+	pv := NewView(ctrl)
+	const viewW = 360
+	tt := ui.NewTester(pv.View, viewW, 800)
+	pv.ResetForOpen(tt.Now())
+	tt.Frame()
+
+	for _, tc := range []struct {
+		label string
+		minW  float32
+	}{
+		{"返回", 34},
+		{"后台播放：开", 32},
+		{"适应", 32},
+		{"播放倍速", 44},
+		{"删除视频", 32},
+		{"锁定", 32},
+	} {
+		rect, ok := tt.Find(tc.label)
+		if !ok {
+			t.Fatalf("expected top bar control %q", tc.label)
+		}
+		if rect.W < tc.minW {
+			t.Fatalf("control %q squeezed: got width %.1f < %.1f (%+v)", tc.label, rect.W, tc.minW, rect)
+		}
+		if rect.X < 0 || rect.X+rect.W > float32(viewW) {
+			t.Fatalf("control %q out of viewport [0, %d]: %+v", tc.label, viewW, rect)
+		}
+	}
+}
+
+func TestPlayerViewDeleteVideoFlow(t *testing.T) {
+	ctx := context.Background()
+	repo := store.NewMemoryStore()
+	_ = repo.UpsertSource(ctx, store.Source{ID: "s1", Kind: store.SourceFolder, URIOrBucket: "tree", DisplayName: "Clips", Status: store.SourceOK})
+	_ = repo.SyncSourceVideos(ctx, "s1", []store.Video{
+		{ID: "1", SourceID: "s1", ContentURI: "u1", Title: "first.mp4", DurationMS: 60000},
+		{ID: "2", SourceID: "s1", ContentURI: "u2", Title: "second.mp4", DurationMS: 60000},
+	}, nil)
+
+	be := &stubBackend{}
+	del := &viewStubDeleter{err: androidmedia.ErrWritePermissionRequired}
+	ctrl := player.NewController(repo, be, nil)
+	ctrl.SetDeleter(del)
+
+	v1 := library.VideoItem{Video: store.Video{ID: "1", SourceID: "s1", ContentURI: "u1", Title: "first.mp4", DurationMS: 60000}}
+	v2 := library.VideoItem{Video: store.Video{ID: "2", SourceID: "s1", ContentURI: "u2", Title: "second.mp4", DurationMS: 60000}}
+	_ = ctrl.Open(ctx, v1, []library.VideoItem{v1, v2})
+	ctrl.HandleBackendState(ctx, player.BackendState{Ready: true, Playing: true, PositionMS: 5000, DurationMS: 60000, Rate: 1.0})
+
+	pv := NewView(ctrl)
+	backCalls := 0
+	pv.OnBackToLibrary = func() { backCalls++ }
+	tt := ui.NewTester(pv.View, 400, 800)
+	pv.ResetForOpen(tt.Now())
+	tt.Frame()
+
+	// Open delete sheet and cancel.
+	if err := tt.Click("删除视频"); err != nil {
+		t.Fatalf("Click 删除视频: %v", err)
+	}
+	settlePlayerSheet(tt)
+	if !pv.deleteOpen {
+		t.Fatalf("expected deleteOpen=true")
+	}
+	if err := tt.Click("取消"); err != nil {
+		t.Fatalf("Click 取消: %v", err)
+	}
+	settlePlayerSheet(tt)
+	if pv.deleteOpen {
+		t.Fatalf("expected deleteOpen=false after cancel")
+	}
+
+	// Confirm delete when ErrWritePermissionRequired -> shows guidance toast.
+	if err := tt.Click("删除视频"); err != nil {
+		t.Fatalf("Click 删除视频: %v", err)
+	}
+	settlePlayerSheet(tt)
+	if err := tt.Click("永久删除"); err != nil {
+		t.Fatalf("Click 永久删除: %v", err)
+	}
+	waitUntil(t, func() bool {
+		tt.Frame()
+		return slices.Contains(tt.Texts(), "请重新授权该文件夹写入权限后再删除")
+	})
+
+	// Allow deletion -> deletes first.mp4 and advances to second.mp4.
+	del.mu.Lock()
+	del.err = nil
+	del.res = true
+	del.mu.Unlock()
+	if err := tt.Click("删除视频"); err != nil {
+		t.Fatalf("Click 删除视频: %v", err)
+	}
+	settlePlayerSheet(tt)
+	if err := tt.Click("永久删除"); err != nil {
+		t.Fatalf("Click 永久删除: %v", err)
+	}
+	waitUntil(t, func() bool {
+		tt.Frame()
+		return ctrl.Snapshot().Item.ContentURI == "u2" && !pv.deleting
+	})
+	if backCalls != 0 {
+		t.Fatalf("expected to stay in player when queue still has u2")
+	}
+
+	// Delete last video second.mp4 -> returns to library.
+	if err := tt.Click("删除视频"); err != nil {
+		t.Fatalf("Click 删除视频: %v", err)
+	}
+	settlePlayerSheet(tt)
+	if err := tt.Click("永久删除"); err != nil {
+		t.Fatalf("Click 永久删除: %v", err)
+	}
+	waitUntil(t, func() bool {
+		tt.Frame()
+		return backCalls == 1
+	})
 }

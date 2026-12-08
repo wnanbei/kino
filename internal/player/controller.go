@@ -2,8 +2,10 @@ package player
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
+	"os"
 	"sync"
 	"time"
 
@@ -99,12 +101,24 @@ type WindowControl interface {
 	SetImmersive(ctx context.Context, on bool) error
 }
 
+// FileDeleter permanently deletes a video file from device storage.
+type FileDeleter interface {
+	DeleteVideo(ctx context.Context, contentURI string) (deleted bool, err error)
+}
+
+// DeleteOutcome reports the result of deleting the currently playing video.
+type DeleteOutcome struct {
+	Deleted    bool
+	QueueEmpty bool
+}
+
 // Controller coordinates playback state, queue navigation, resume persistence, and lifecycle.
 type Controller struct {
 	mu             sync.Mutex
 	repo           store.Repository
 	backend        Backend
 	winCtrl        WindowControl
+	deleter        FileDeleter
 	now            func() time.Time
 	randIntn       func(int) int
 	sourceNames    map[string]string
@@ -200,6 +214,13 @@ func (c *Controller) SetSources(sources []store.Source) {
 	for _, s := range sources {
 		c.sourceNames[s.ID] = s.DisplayName
 	}
+}
+
+// SetDeleter configures the platform file deleter used by DeleteCurrent.
+func (c *Controller) SetDeleter(d FileDeleter) {
+	c.mu.Lock()
+	c.deleter = d
+	c.mu.Unlock()
 }
 
 // Open starts playback of item within queue, restoring saved resume position when eligible.
@@ -584,6 +605,83 @@ func (c *Controller) Stop(ctx context.Context) error {
 		return c.backend.Stop(ctx)
 	}
 	return nil
+}
+
+// DeleteCurrent pauses playback, permanently deletes the current video file, removes it
+// from the store/queue, and advances to the next video or stops if the queue is empty.
+func (c *Controller) DeleteCurrent(ctx context.Context) (DeleteOutcome, error) {
+	c.mu.Lock()
+	if !c.active || c.item.ContentURI == "" {
+		c.mu.Unlock()
+		return DeleteOutcome{}, errors.New("no active video")
+	}
+	deleter := c.deleter
+	if deleter == nil {
+		c.mu.Unlock()
+		return DeleteOutcome{}, errors.New("file deleter unavailable")
+	}
+	uri := c.item.ContentURI
+	thumbPath := c.item.ThumbPath
+	c.mu.Unlock()
+
+	_ = c.Pause(ctx)
+
+	deleted, err := deleter.DeleteVideo(ctx, uri)
+	if err != nil || !deleted {
+		return DeleteOutcome{Deleted: false}, err
+	}
+
+	if c.repo != nil {
+		_ = c.repo.DeleteVideoByURI(ctx, uri)
+	}
+	if thumbPath != "" {
+		_ = os.Remove(thumbPath)
+	}
+
+	c.mu.Lock()
+	removedIdx := -1
+	filtered := make([]library.VideoItem, 0, len(c.queue))
+	for i, q := range c.queue {
+		if q.ContentURI == uri && removedIdx < 0 {
+			removedIdx = i
+			continue
+		}
+		filtered = append(filtered, q)
+	}
+	c.queue = filtered
+	if len(c.queue) == 0 {
+		c.queueIdx = 0
+		c.shuffleHistory = nil
+		c.shufflePos = 0
+		c.shuffleVisited = nil
+		c.mu.Unlock()
+		_ = c.Stop(ctx)
+		return DeleteOutcome{Deleted: true, QueueEmpty: true}, nil
+	}
+
+	nextIdx := removedIdx
+	if nextIdx < 0 {
+		nextIdx = c.queueIdx
+	}
+	if nextIdx >= len(c.queue) {
+		nextIdx = len(c.queue) - 1
+	}
+	if c.prefs.EndBehavior == store.EndBehaviorShuffle && len(c.queue) > 1 {
+		rng := c.randIntn
+		if rng == nil {
+			rng = rand.IntN
+		}
+		nextIdx = rng(len(c.queue))
+	}
+	c.shuffleHistory = []int{nextIdx}
+	c.shufflePos = 0
+	c.shuffleVisited = map[int]bool{nextIdx: true}
+	c.mu.Unlock()
+
+	if err := c.openAtIndex(ctx, nextIdx); err != nil {
+		return DeleteOutcome{Deleted: true, QueueEmpty: false}, err
+	}
+	return DeleteOutcome{Deleted: true, QueueEmpty: false}, nil
 }
 
 // HandleBackendState updates live state, debounces resume persistence, and handles end behavior.

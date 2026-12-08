@@ -45,7 +45,7 @@ func runRepositoryTests(t *testing.T, repo Repository) {
 		DefaultRate:           1.25,
 		EndBehavior:           EndBehaviorShuffle,
 		ThemeMode:             ThemeLight,
-		SortField:             SortBySize,
+		SortField:             SortByCaptured,
 		SortDirection:         SortAsc,
 	}
 	if err := repo.SavePreferences(ctx, wantPrefs); err != nil {
@@ -123,6 +123,7 @@ func runRepositoryTests(t *testing.T, repo Repository) {
 		Height:     1080,
 		SizeBytes:  1024,
 		ModifiedAt: 500,
+		CapturedAt: 450,
 	}
 	v2 := Video{
 		ID:         "v-2",
@@ -151,13 +152,24 @@ func runRepositoryTests(t *testing.T, repo Repository) {
 	if err := repo.UpdateVideoThumb(ctx, v1.ContentURI, "/cache/thumbs/v1.jpg"); err != nil {
 		t.Fatalf("UpdateVideoThumb: %v", err)
 	}
-	if err := repo.UpdateVideoMeta(ctx, v2.ContentURI, 45000, 1280, 720); err != nil {
+	if err := repo.UpdateVideoMeta(ctx, v2.ContentURI, 45000, 1280, 720, 420); err != nil {
 		t.Fatalf("UpdateVideoMeta: %v", err)
 	}
+	// Updating only captured_at must preserve previously stored duration and dimensions.
+	if err := repo.UpdateVideoMeta(ctx, v2.ContentURI, 0, 0, 0, 430); err != nil {
+		t.Fatalf("UpdateVideoMeta capturedAt only: %v", err)
+	}
+	src1VideosBefore, _ := repo.ListVideos(ctx, "src-1")
+	for _, vid := range src1VideosBefore {
+		if vid.ContentURI == v2.ContentURI && (vid.DurationMS != 45000 || vid.Width != 1280 || vid.CapturedAt != 430) {
+			t.Fatalf("expected UpdateVideoMeta to preserve duration/width and update capturedAt=430, got %+v", vid)
+		}
+	}
 
-	// Upsert v1 again with empty thumb_path & zero duration; existing thumb & duration should survive.
+	// Upsert v1 again with empty thumb_path, zero duration, and zero captured_at; existing values should survive.
 	v1Refresh := v1
 	v1Refresh.DurationMS = 0
+	v1Refresh.CapturedAt = 0
 	v1Refresh.ThumbPath = ""
 	v1Refresh.SizeBytes = 1025
 	if err := repo.SyncSourceVideos(ctx, "src-1", []Video{v1Refresh}, []string{v2.ContentURI}); err != nil {
@@ -168,7 +180,7 @@ func runRepositoryTests(t *testing.T, repo Repository) {
 	if err != nil {
 		t.Fatalf("ListVideos src-1: %v", err)
 	}
-	if len(src1Videos) != 1 || src1Videos[0].ThumbPath != "/cache/thumbs/v1.jpg" || src1Videos[0].DurationMS != 60000 || src1Videos[0].SizeBytes != 1025 {
+	if len(src1Videos) != 1 || src1Videos[0].ThumbPath != "/cache/thumbs/v1.jpg" || src1Videos[0].DurationMS != 60000 || src1Videos[0].CapturedAt != 450 || src1Videos[0].SizeBytes != 1025 {
 		t.Fatalf("unexpected refreshed src-1 videos: %+v", src1Videos)
 	}
 
@@ -199,5 +211,32 @@ func runRepositoryTests(t *testing.T, repo Repository) {
 	}
 	if st, ok := states[v1.ContentURI]; !ok || st.PositionMS != 15000 {
 		t.Fatalf("expected playback_state preserved after source delete, got %+v", states)
+	}
+
+	// DeleteVideoByURI deletes v3 and its playback state while keeping other playback states.
+	if err := repo.UpsertPlaybackState(ctx, PlaybackState{
+		ContentURI:   v3.ContentURI,
+		PositionMS:   4000,
+		DurationMS:   12000,
+		LastPlayedAt: 10000,
+	}); err != nil {
+		t.Fatalf("UpsertPlaybackState v3: %v", err)
+	}
+	if err := repo.DeleteVideoByURI(ctx, v3.ContentURI); err != nil {
+		t.Fatalf("DeleteVideoByURI v3: %v", err)
+	}
+	allVideos, err = repo.ListVideos(ctx, "")
+	if err != nil || len(allVideos) != 0 {
+		t.Fatalf("expected 0 videos after DeleteVideoByURI, got %+v, err=%v", allVideos, err)
+	}
+	states, err = repo.GetPlaybackStates(ctx)
+	if err != nil {
+		t.Fatalf("GetPlaybackStates after DeleteVideoByURI: %v", err)
+	}
+	if _, exists := states[v3.ContentURI]; exists {
+		t.Fatalf("expected v3 playback state deleted, got %+v", states)
+	}
+	if _, ok := states[v1.ContentURI]; !ok {
+		t.Fatalf("expected v1 playback state untouched, got %+v", states)
 	}
 }

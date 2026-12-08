@@ -13,6 +13,10 @@ const pluginID = "androidmedia"
 // is no longer readable and needs re-authorization or removal by the user.
 var ErrPermissionRevoked = errors.New("androidmedia: permission revoked")
 
+// ErrWritePermissionRequired indicates that a SAF tree URI lacks write/delete permission
+// and needs to be re-authorized by the user.
+var ErrWritePermissionRequired = errors.New("androidmedia: write permission required")
+
 // PermissionStatus describes the current video media library permission state.
 type PermissionStatus string
 
@@ -38,6 +42,7 @@ type ScannedVideo struct {
 	Height     int    `json:"height"`
 	SizeBytes  int64  `json:"sizeBytes"`
 	ModifiedAt int64  `json:"modifiedAt"`
+	CapturedAt int64  `json:"capturedAt"`
 }
 
 // FolderScanResult contains the videos scanned from a SAF folder tree, or Revoked=true.
@@ -55,11 +60,12 @@ type PhotoAlbum struct {
 	CoverURI         string `json:"coverUri"`
 }
 
-// VideoMetadata contains probed duration and dimensions for a video URI.
+// VideoMetadata contains probed duration, dimensions, and capture timestamp for a video URI.
 type VideoMetadata struct {
 	DurationMS int64 `json:"durationMs"`
 	Width      int   `json:"width"`
 	Height     int   `json:"height"`
+	CapturedAt int64 `json:"capturedAt"`
 }
 
 // PickFolder launches Android's SAF directory picker and persists read permission.
@@ -158,13 +164,29 @@ func SetImmersive(ctx context.Context, on bool) error {
 	}, nil))
 }
 
+// DeleteVideo permanently deletes a video file identified by contentURI.
+func DeleteVideo(ctx context.Context, contentURI string) (bool, error) {
+	var out struct {
+		Deleted bool `json:"deleted"`
+	}
+	err := mygo.Native(pluginID).Call(ctx, "deleteVideo", map[string]any{
+		"contentUri": contentURI,
+	}, &out)
+	return out.Deleted, mapError(err)
+}
+
 func mapError(err error) error {
 	if err == nil {
 		return nil
 	}
 	var pe *mygo.NativeError
-	if errors.As(err, &pe) && pe.Code == "PermissionRevoked" {
-		return ErrPermissionRevoked
+	if errors.As(err, &pe) {
+		switch pe.Code {
+		case "PermissionRevoked":
+			return ErrPermissionRevoked
+		case "WritePermissionRequired":
+			return ErrWritePermissionRequired
+		}
 	}
 	return err
 }

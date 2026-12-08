@@ -142,6 +142,9 @@ func (m *MemoryStore) SyncSourceVideos(ctx context.Context, sourceID string, ups
 			if v.Height == 0 {
 				v.Height = prev.Height
 			}
+			if v.CapturedAt == 0 {
+				v.CapturedAt = prev.CapturedAt
+			}
 			if v.ThumbPath == "" {
 				v.ThumbPath = prev.ThumbPath
 			}
@@ -164,16 +167,25 @@ func (m *MemoryStore) UpdateVideoThumb(ctx context.Context, contentURI, thumbPat
 	return nil
 }
 
-func (m *MemoryStore) UpdateVideoMeta(ctx context.Context, contentURI string, durationMS int64, width, height int) error {
+func (m *MemoryStore) UpdateVideoMeta(ctx context.Context, contentURI string, durationMS int64, width, height int, capturedAt int64) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if v, ok := m.videos[contentURI]; ok {
-		v.DurationMS = durationMS
-		v.Width = width
-		v.Height = height
+		if durationMS > 0 {
+			v.DurationMS = durationMS
+		}
+		if width > 0 {
+			v.Width = width
+		}
+		if height > 0 {
+			v.Height = height
+		}
+		if capturedAt > 0 {
+			v.CapturedAt = capturedAt
+		}
 		m.videos[contentURI] = v
 	}
 	return nil
@@ -218,5 +230,16 @@ func (m *MemoryStore) SavePreferences(ctx context.Context, prefs Preferences) er
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.prefs = prefs
+	return nil
+}
+
+func (m *MemoryStore) DeleteVideoByURI(ctx context.Context, contentURI string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.videos, contentURI)
+	delete(m.playback, contentURI)
 	return nil
 }

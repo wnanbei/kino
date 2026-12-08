@@ -2,9 +2,11 @@ package dev.mygo
 
 import android.Manifest
 import android.app.Activity
+import android.app.RecoverableSecurityException
 import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
+import android.content.IntentSender
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -20,11 +22,17 @@ import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.util.Log
 import android.util.Size
 import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -32,11 +40,21 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.time.Instant
+import java.time.OffsetDateTime
 import java.util.ArrayDeque
+import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+
+private const val MIN_VALID_TIMESTAMP_MS = 315_532_800_000L // 1980-01-01T00:00:00Z
 
 class AndroidMediaPlugin : MyGoPlugin {
     private val ioPool = Executors.newFixedThreadPool(3)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val deleteReqSeq = AtomicInteger(0)
     private val codecDecodeLock = Any()
 
     override fun call(method: String, args: JSONObject, reply: PluginReply) {
@@ -48,6 +66,7 @@ class AndroidMediaPlugin : MyGoPlugin {
             "listAlbumVideos" -> listAlbumVideos(args, reply)
             "getThumbnail" -> getThumbnail(args, reply)
             "extractMetadata" -> extractMetadata(args, reply)
+            "deleteVideo" -> deleteVideo(args, reply)
             "moveTaskToBack" -> moveTaskToBack(reply)
             "setOrientation" -> setOrientation(args, reply)
             "setKeepScreenOn" -> setKeepScreenOn(args, reply)
@@ -60,6 +79,7 @@ class AndroidMediaPlugin : MyGoPlugin {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
             addFlags(
                 Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
                     Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
                     Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
             )
@@ -74,8 +94,8 @@ class AndroidMediaPlugin : MyGoPlugin {
                 ioPool.execute {
                     try {
                         val ctx = PluginHost.context
-                        val takeFlags = (data.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            .takeIf { it != 0 } ?: Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        val rwMask = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                        val takeFlags = (data.flags and rwMask).takeIf { it != 0 } ?: Intent.FLAG_GRANT_READ_URI_PERMISSION
                         ctx.contentResolver.takePersistableUriPermission(treeUri, takeFlags)
                         val name = resolveTreeDisplayName(ctx, treeUri)
                         reply.success(
@@ -161,6 +181,7 @@ class AndroidMediaPlugin : MyGoPlugin {
                                         .put("height", 0)
                                         .put("sizeBytes", size)
                                         .put("modifiedAt", mod)
+                                        .put("capturedAt", 0L)
                                 )
                             }
                         }
@@ -315,7 +336,8 @@ class AndroidMediaPlugin : MyGoPlugin {
                     MediaStore.Video.Media.WIDTH,
                     MediaStore.Video.Media.HEIGHT,
                     MediaStore.Video.Media.SIZE,
-                    MediaStore.Video.Media.DATE_MODIFIED
+                    MediaStore.Video.Media.DATE_MODIFIED,
+                    MediaStore.Video.Media.DATE_TAKEN
                 )
                 ctx.contentResolver.query(
                     MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
@@ -332,6 +354,7 @@ class AndroidMediaPlugin : MyGoPlugin {
                     val hIdx = cursor.getColumnIndex(MediaStore.Video.Media.HEIGHT)
                     val sizeIdx = cursor.getColumnIndex(MediaStore.Video.Media.SIZE)
                     val modIdx = cursor.getColumnIndex(MediaStore.Video.Media.DATE_MODIFIED)
+                    val takenIdx = cursor.getColumnIndex(MediaStore.Video.Media.DATE_TAKEN)
 
                     while (cursor.moveToNext()) {
                         val id = cursor.getLong(idIdx)
@@ -343,6 +366,8 @@ class AndroidMediaPlugin : MyGoPlugin {
                         val h = if (hIdx >= 0 && !cursor.isNull(hIdx)) cursor.getInt(hIdx) else 0
                         val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx) else 0L
                         val modMs = if (modIdx >= 0 && !cursor.isNull(modIdx)) cursor.getLong(modIdx) * 1000L else 0L
+                        val rawTaken = if (takenIdx >= 0 && !cursor.isNull(takenIdx)) cursor.getLong(takenIdx) else 0L
+                        val capturedAt = if (rawTaken >= MIN_VALID_TIMESTAMP_MS) rawTaken else 0L
 
                         videos.put(
                             JSONObject()
@@ -353,6 +378,7 @@ class AndroidMediaPlugin : MyGoPlugin {
                                 .put("height", h)
                                 .put("sizeBytes", size)
                                 .put("modifiedAt", modMs)
+                                .put("capturedAt", capturedAt)
                         )
                     }
                 }
@@ -429,16 +455,165 @@ class AndroidMediaPlugin : MyGoPlugin {
                 val dur = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
                 val w = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
                 val h = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                val rawDate = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DATE)
+                val capturedAt = parseMediaDateMs(rawDate)
                 reply.success(
                     JSONObject()
                         .put("durationMs", dur)
                         .put("width", w)
                         .put("height", h)
+                        .put("capturedAt", capturedAt)
                 )
             } catch (_: Exception) {
-                reply.success(JSONObject().put("durationMs", 0L).put("width", 0).put("height", 0))
+                reply.success(JSONObject().put("durationMs", 0L).put("width", 0).put("height", 0).put("capturedAt", 0L))
             } finally {
                 runCatching { mmr.release() }
+            }
+        }
+    }
+
+    private fun parseMediaDateMs(raw: String?): Long {
+        val text = raw?.trim().orEmpty()
+        if (text.isEmpty()) return 0L
+        val utc = TimeZone.getTimeZone("UTC")
+        val patterns = arrayOf(
+            "yyyyMMdd'T'HHmmss.SSS'Z'",
+            "yyyyMMdd'T'HHmmss'Z'",
+            "yyyyMMdd'T'HHmmss",
+            "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+            "yyyy-MM-dd'T'HH:mm:ss'Z'",
+            "yyyy-MM-dd'T'HH:mm:ss",
+            "yyyy-MM-dd HH:mm:ss",
+            "yyyy MM dd"
+        )
+        for (pattern in patterns) {
+            val ms = runCatching {
+                SimpleDateFormat(pattern, Locale.US).apply {
+                    timeZone = utc
+                    isLenient = false
+                }.parse(text)?.time ?: 0L
+            }.getOrDefault(0L)
+            if (ms >= MIN_VALID_TIMESTAMP_MS) return ms
+        }
+        val isoMs = runCatching { OffsetDateTime.parse(text).toInstant().toEpochMilli() }.getOrNull()
+            ?: runCatching { Instant.parse(text).toEpochMilli() }.getOrNull()
+            ?: 0L
+        return if (isoMs >= MIN_VALID_TIMESTAMP_MS) isoMs else 0L
+    }
+
+    private fun deleteVideo(args: JSONObject, reply: PluginReply) {
+        val rawUri = args.optString("contentUri")
+        if (rawUri.isEmpty()) {
+            reply.failure(PluginFailure("InvalidArgs", "missing contentUri"))
+            return
+        }
+        val ctx = PluginHost.context
+        val uri = Uri.parse(rawUri)
+
+        if (DocumentsContract.isDocumentUri(ctx, uri)) {
+            ioPool.execute {
+                try {
+                    if (DocumentsContract.deleteDocument(ctx.contentResolver, uri)) {
+                        reply.success(JSONObject().put("deleted", true))
+                    } else {
+                        reply.failure(PluginFailure("DeleteFailed", "deleteDocument returned false"))
+                    }
+                } catch (_: SecurityException) {
+                    reply.failure(PluginFailure("WritePermissionRequired", "missing SAF write permission"))
+                } catch (e: Exception) {
+                    reply.failure(PluginFailure("DeleteFailed", e.message ?: e.toString()))
+                }
+            }
+            return
+        }
+
+        if (uri.authority == MediaStore.AUTHORITY) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                try {
+                    val pi = MediaStore.createDeleteRequest(ctx.contentResolver, listOf(uri))
+                    launchIntentSender(pi.intentSender) { resultCode ->
+                        reply.success(JSONObject().put("deleted", resultCode == Activity.RESULT_OK))
+                    }
+                } catch (_: IllegalArgumentException) {
+                    // Item already absent from MediaStore.
+                    reply.success(JSONObject().put("deleted", true))
+                } catch (e: Exception) {
+                    reply.failure(PluginFailure("DeleteFailed", e.message ?: e.toString()))
+                }
+                return
+            }
+
+            ioPool.execute {
+                try {
+                    val rows = ctx.contentResolver.delete(uri, null, null)
+                    if (rows > 0) {
+                        reply.success(JSONObject().put("deleted", true))
+                    } else {
+                        reply.failure(PluginFailure("DeleteFailed", "delete returned 0 rows"))
+                    }
+                } catch (e: SecurityException) {
+                    if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q && e is RecoverableSecurityException) {
+                        launchIntentSender(e.userAction.actionIntent.intentSender) { resultCode ->
+                            if (resultCode != Activity.RESULT_OK) {
+                                reply.success(JSONObject().put("deleted", false))
+                                return@launchIntentSender
+                            }
+                            ioPool.execute {
+                                try {
+                                    val rows = ctx.contentResolver.delete(uri, null, null)
+                                    reply.success(JSONObject().put("deleted", rows > 0))
+                                } catch (ex: Exception) {
+                                    reply.failure(PluginFailure("DeleteFailed", ex.message ?: ex.toString()))
+                                }
+                            }
+                        }
+                    } else {
+                        reply.failure(PluginFailure("WritePermissionRequired", e.message ?: e.toString()))
+                    }
+                } catch (e: Exception) {
+                    reply.failure(PluginFailure("DeleteFailed", e.message ?: e.toString()))
+                }
+            }
+            return
+        }
+
+        ioPool.execute {
+            try {
+                val rows = ctx.contentResolver.delete(uri, null, null)
+                if (rows > 0) {
+                    reply.success(JSONObject().put("deleted", true))
+                } else {
+                    reply.failure(PluginFailure("DeleteFailed", "delete returned 0 rows"))
+                }
+            } catch (_: SecurityException) {
+                reply.failure(PluginFailure("WritePermissionRequired", "missing write permission"))
+            } catch (e: Exception) {
+                reply.failure(PluginFailure("DeleteFailed", e.message ?: e.toString()))
+            }
+        }
+    }
+
+    private fun launchIntentSender(intentSender: IntentSender, onResult: (Int) -> Unit) {
+        mainHandler.post {
+            val act = PluginHost.activity as? ComponentActivity
+            if (act == null) {
+                onResult(Activity.RESULT_CANCELED)
+                return@post
+            }
+            val key = "kino_delete_${deleteReqSeq.incrementAndGet()}"
+            var launcher: ActivityResultLauncher<IntentSenderRequest>? = null
+            launcher = act.activityResultRegistry.register(
+                key,
+                ActivityResultContracts.StartIntentSenderForResult()
+            ) { res ->
+                launcher?.unregister()
+                onResult(res.resultCode)
+            }
+            try {
+                launcher.launch(IntentSenderRequest.Builder(intentSender).build())
+            } catch (_: Exception) {
+                launcher.unregister()
+                onResult(Activity.RESULT_CANCELED)
             }
         }
     }

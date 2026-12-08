@@ -20,8 +20,10 @@ import (
 )
 
 type thumbStubProvider struct {
-	calls atomic.Int32
-	fn    func(uri, key string) (string, error)
+	calls     atomic.Int32
+	metaCalls atomic.Int32
+	fn        func(uri, key string) (string, error)
+	metaFn    func(uri string) (androidmedia.VideoMetadata, error)
 }
 
 func (p *thumbStubProvider) PickFolder(context.Context) (androidmedia.PickedFolder, error) {
@@ -46,7 +48,11 @@ func (p *thumbStubProvider) GetThumbnail(_ context.Context, contentURI, cacheKey
 	}
 	return "", nil
 }
-func (p *thumbStubProvider) ExtractMetadata(context.Context, string) (androidmedia.VideoMetadata, error) {
+func (p *thumbStubProvider) ExtractMetadata(_ context.Context, uri string) (androidmedia.VideoMetadata, error) {
+	p.metaCalls.Add(1)
+	if p.metaFn != nil {
+		return p.metaFn(uri)
+	}
 	return androidmedia.VideoMetadata{}, nil
 }
 func (p *thumbStubProvider) MoveTaskToBack(context.Context) error { return nil }
@@ -163,4 +169,81 @@ func TestThumbManagerLoadAndResetFailedRetry(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatal("timed out waiting for retried thumbnail bitmap")
+}
+
+func TestThumbManagerMetaProbeCapturedAtAndDedupe(t *testing.T) {
+	ctx := context.Background()
+	repo := store.NewMemoryStore()
+	src := store.Source{ID: "src-1", Kind: store.SourceFolder, URIOrBucket: "content://tree/cam", DisplayName: "Cam", Status: store.SourceOK}
+	_ = repo.UpsertSource(ctx, src)
+	_ = repo.SyncSourceVideos(ctx, src.ID, []store.Video{
+		{ID: "v1", SourceID: src.ID, ContentURI: "u-cap", Title: "cap.mp4", DurationMS: 12000},
+		{ID: "v2", SourceID: src.ID, ContentURI: "u-nodate", Title: "nodate.mp4", DurationMS: 9000},
+	}, nil)
+
+	jpgPath := writeTestJPEG(t, t.TempDir(), "thumb.jpg")
+	prov := &thumbStubProvider{
+		fn: func(uri, key string) (string, error) { return jpgPath, nil },
+		metaFn: func(uri string) (androidmedia.VideoMetadata, error) {
+			if uri == "u-cap" {
+				return androidmedia.VideoMetadata{CapturedAt: 1700000000000}, nil
+			}
+			return androidmedia.VideoMetadata{}, nil
+		},
+	}
+	svc := library.NewService(repo, prov)
+
+	var (
+		mu         sync.Mutex
+		loadedMeta = make(map[string]androidmedia.VideoMetadata)
+	)
+	tm := NewThumbManager(svc, prov, func(uri, _ string, meta androidmedia.VideoMetadata) {
+		mu.Lock()
+		loadedMeta[uri] = meta
+		mu.Unlock()
+	})
+
+	// First Get loads thumb AND probes metadata (with existing thumb cached, or fresh load).
+	tm.Get("u-cap", jpgPath, true)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		got := loadedMeta["u-cap"].CapturedAt
+		mu.Unlock()
+		if got == 1700000000000 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	vids, _ := repo.ListVideos(ctx, src.ID)
+	for _, v := range vids {
+		if v.ContentURI == "u-cap" {
+			if v.CapturedAt != 1700000000000 || v.DurationMS != 12000 {
+				t.Fatalf("expected CapturedAt=1700000000000 and preserved DurationMS=12000, got %+v", v)
+			}
+		}
+	}
+
+	// Video without capture date is probed once; subsequent Get(needMeta=true) does not re-probe.
+	tm.Get("u-nodate", jpgPath, true)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tm.mu.Lock()
+		probed := tm.metaProbed["u-nodate"]
+		inFlight := tm.inFlight["u-nodate"]
+		tm.mu.Unlock()
+		if probed && !inFlight {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	callsAfterFirst := prov.metaCalls.Load()
+	// Repeated Get on cached bitmap with needMeta=true should NOT call ExtractMetadata again.
+	if bmp := tm.Get("u-nodate", jpgPath, true); bmp == nil {
+		t.Fatalf("expected cached bitmap for u-nodate")
+	}
+	time.Sleep(30 * time.Millisecond)
+	if prov.metaCalls.Load() != callsAfterFirst {
+		t.Fatalf("expected no repeated meta probe for u-nodate; calls %d -> %d", callsAfterFirst, prov.metaCalls.Load())
+	}
 }

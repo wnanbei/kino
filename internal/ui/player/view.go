@@ -2,8 +2,11 @@ package player
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
+	"strconv"
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -15,6 +18,7 @@ import (
 	"github.com/wnanbei/kino/internal/ui/icons"
 	"github.com/wnanbei/kino/internal/ui/sheet"
 	"github.com/wnanbei/kino/internal/ui/theme"
+	"github.com/wnanbei/kino/plugins/androidmedia"
 )
 
 const (
@@ -42,6 +46,8 @@ type View struct {
 	unlockHideAt     time.Time
 	speedOpen        bool
 	modeOpen         bool
+	deleteOpen       bool
+	deleting         bool
 	toastText        string
 	toastHideAt      time.Time
 
@@ -54,6 +60,9 @@ type View struct {
 	pointerUpReal bool
 	pendingTouch  []pendingTouch
 	invalidate    func()
+
+	pendingMu sync.Mutex
+	pending   []func()
 }
 
 // NewView constructs a PlayerView bound to ctrl.
@@ -77,6 +86,8 @@ func (v *View) ResetForOpen(now time.Time) {
 	v.unlockBtnVisible = false
 	v.speedOpen = false
 	v.modeOpen = false
+	v.deleteOpen = false
+	v.deleting = false
 	v.toastText = ""
 	v.toastHideAt = time.Time{}
 	v.scrubbing = false
@@ -94,6 +105,10 @@ func (v *View) HandleBack() bool {
 
 // HandleBackAt handles back navigation at the provided timestamp.
 func (v *View) HandleBackAt(now time.Time) bool {
+	if v.deleteOpen {
+		v.deleteOpen = false
+		return true
+	}
 	if v.modeOpen {
 		v.modeOpen = false
 		return true
@@ -119,6 +134,7 @@ func (v *View) HandleBackAt(now time.Time) bool {
 
 // View builds the PlayerView UI tree.
 func (v *View) View(c *ui.Context) {
+	v.drainPending()
 	p := theme.DarkPalette()
 	c.SetTheme(theme.KinoDark())
 	now := c.Now()
@@ -163,6 +179,7 @@ func (v *View) View(c *ui.Context) {
 
 	v.renderSpeedSheet(c, now, snap, p)
 	v.renderModeSheet(c, now, snap, p)
+	v.renderDeleteSheet(c, now, snap, p)
 	v.scheduleTimers(c, now)
 }
 
@@ -231,7 +248,7 @@ func (v *View) renderGestureOverlay(c *ui.Context, now time.Time, winW, winH flo
 		return
 	}
 
-	if !v.speedOpen && !v.modeOpen {
+	if !v.speedOpen && !v.modeOpen && !v.deleteOpen {
 		for _, pt := range pending {
 			evs := v.gestures.OnTouch(now, w, h, 1, pt.phase, pt.x, pt.y)
 			v.applyGestures(now, evs)
@@ -306,8 +323,8 @@ func (v *View) renderHUD(c *ui.Context, now time.Time, snap player.Snapshot, top
 	ui.Row(c).Absolute().Left(0).Top(0).Right(0).
 		Background(ui.RGBA(0, 0, 0, 0.65)).
 		Padding(top+10, right+16, 12, left+16).
-		AlignItems(ui.Center).Gap(8).Children(func() {
-		if playerIconButton(c, icons.Back, 36, 18, ui.RGBA(255, 255, 255, 0.14), pal.TextPrimary, "返回").Clicked() {
+		AlignItems(ui.Center).Gap(6).Children(func() {
+		if playerIconButton(c, icons.Back, 34, 18, ui.RGBA(255, 255, 255, 0.14), pal.TextPrimary, "返回").Clicked() {
 			if v.OnBackToLibrary != nil {
 				v.OnBackToLibrary()
 			}
@@ -316,8 +333,10 @@ func (v *View) renderHUD(c *ui.Context, now time.Time, snap player.Snapshot, top
 			}
 		}
 
-		ui.Text(c, snap.Item.Title).FontSize(15).FontWeight(600).TextColor(pal.TextPrimary).
-			Grow(1).MaxLines(1).Ellipsis("...")
+		ui.Box(c).Grow(1).Basis(0).MinWidth(0).Clip().Children(func() {
+			ui.Text(c, snap.Item.Title).FillWidth().FontSize(15).FontWeight(600).TextColor(pal.TextPrimary).
+				MaxLines(1).Ellipsis("...")
+		})
 
 		bgIcon := icons.HeadphonesOff
 		bgBtnColor := ui.RGBA(255, 255, 255, 0.14)
@@ -329,7 +348,7 @@ func (v *View) renderHUD(c *ui.Context, now time.Time, snap player.Snapshot, top
 			bgFgColor = pal.AccentText
 			bgLabel = "后台播放：开"
 		}
-		if playerIconButton(c, bgIcon, 34, 18, bgBtnColor, bgFgColor, bgLabel).Clicked() {
+		if playerIconButton(c, bgIcon, 32, 17, bgBtnColor, bgFgColor, bgLabel).Clicked() {
 			nextBg := !snap.Preferences.BackgroundPlay
 			v.resetHUDTimer(now)
 			if nextBg {
@@ -347,7 +366,7 @@ func (v *View) renderHUD(c *ui.Context, now time.Time, snap player.Snapshot, top
 			scaleIcon = icons.ScaleCover
 			scaleLabel = "铺满"
 		}
-		if playerIconButton(c, scaleIcon, 34, 18, ui.RGBA(255, 255, 255, 0.14), pal.TextPrimary, scaleLabel).Clicked() {
+		if playerIconButton(c, scaleIcon, 32, 17, ui.RGBA(255, 255, 255, 0.14), pal.TextPrimary, scaleLabel).Clicked() {
 			v.resetHUDTimer(now)
 			v.toggleScaleModeAsync()
 		}
@@ -359,15 +378,20 @@ func (v *View) renderHUD(c *ui.Context, now time.Time, snap player.Snapshot, top
 		if rate <= 0 {
 			rate = 1.0
 		}
-		rateLabel := fmt.Sprintf("%.2gx", rate)
-		if ui.Button(c, rateLabel).Height(34).PaddingX(10).Radius(17).
+		rateLabel := formatRate(rate)
+		if ui.Button(c, rateLabel).Height(32).MinWidth(44).PaddingX(8).Radius(16).Shrink(0).
 			Background(ui.RGBA(255, 255, 255, 0.14)).TextColor(pal.TextPrimary).
 			FontSize(12).FontWeight(600).Label("播放倍速").Clicked() {
 			v.resetHUDTimer(now)
 			v.speedOpen = true
 		}
 
-		if playerIconButton(c, icons.Lock, 34, 18, ui.RGBA(255, 255, 255, 0.14), pal.TextPrimary, "锁定").Clicked() {
+		if playerIconButton(c, icons.Trash, 32, 17, ui.RGBA(255, 255, 255, 0.14), pal.TextPrimary, "删除视频").Clicked() {
+			v.resetHUDTimer(now)
+			v.deleteOpen = true
+		}
+
+		if playerIconButton(c, icons.Lock, 32, 17, ui.RGBA(255, 255, 255, 0.14), pal.TextPrimary, "锁定").Clicked() {
 			v.gestures.Reset()
 			v.locked = true
 			v.hudVisible = false
@@ -497,7 +521,7 @@ func (v *View) renderHUD(c *ui.Context, now time.Time, snap player.Snapshot, top
 
 func (v *View) renderSpeedSheet(c *ui.Context, now time.Time, snap player.Snapshot, pal theme.Palette) {
 	sheet.Show(c, &v.speedOpen, sheet.Options{
-		HeightFraction: 0.34,
+		HeightFraction: 0.38,
 		Background:     pal.BgSurface,
 		Border:         pal.Border,
 		Grabber:        pal.TextMuted.Alpha(0.35),
@@ -505,27 +529,34 @@ func (v *View) renderSpeedSheet(c *ui.Context, now time.Time, snap player.Snapsh
 	}, func() {
 		ui.Column(c).Fill().Padding(8, 16, 20, 16).Gap(12).Children(func() {
 			ui.Text(c, "播放倍速").FontSize(17).Bold().TextColor(pal.TextPrimary)
-			ui.Row(c).FillWidth().Gap(8).Children(func() {
-				rates := []float64{0.5, 0.75, 1.0, 1.25, 1.5, 2.0}
-				cur := snap.State.Rate
-				if cur <= 0 {
-					cur = 1.0
-				}
-				for _, r := range rates {
-					active := math.Abs(cur-r) < 0.01
-					bg := pal.BgElevated
-					fg := pal.TextPrimary
-					if active {
-						bg = pal.Accent
-						fg = pal.AccentText
-					}
-					label := fmt.Sprintf("%.2gx", r)
-					if ui.Button(c.Key(r), label).Grow(1).Height(40).Radius(10).
-						Background(bg).TextColor(fg).FontSize(13).Clicked() {
-						v.speedOpen = false
-						v.resetHUDTimer(now)
-						v.setRateAsync(r)
-					}
+			rows := [][]float64{
+				{0.5, 0.75, 1.0},
+				{1.25, 1.5, 2.0},
+			}
+			cur := snap.State.Rate
+			if cur <= 0 {
+				cur = 1.0
+			}
+			ui.Column(c).FillWidth().Gap(8).Children(func() {
+				for _, rowRates := range rows {
+					ui.Row(c).FillWidth().Gap(8).Children(func() {
+						for _, r := range rowRates {
+							active := math.Abs(cur-r) < 0.01
+							bg := pal.BgElevated
+							fg := pal.TextPrimary
+							if active {
+								bg = pal.Accent
+								fg = pal.AccentText
+							}
+							label := formatRate(r)
+							if ui.Button(c.Key(r), label).Grow(1).Height(44).PaddingX(8).Radius(10).
+								Background(bg).TextColor(fg).FontSize(14).FontWeight(600).Label(label).Clicked() {
+								v.speedOpen = false
+								v.resetHUDTimer(now)
+								v.setRateAsync(r)
+							}
+						}
+					})
 				}
 			})
 		})
@@ -586,6 +617,38 @@ func (v *View) renderModeSheet(c *ui.Context, now time.Time, snap player.Snapsho
 	})
 }
 
+func (v *View) renderDeleteSheet(c *ui.Context, now time.Time, snap player.Snapshot, pal theme.Palette) {
+	sheet.Show(c, &v.deleteOpen, sheet.Options{
+		HeightFraction: 0.34,
+		Background:     pal.BgSurface,
+		Border:         pal.Border,
+		Grabber:        pal.TextMuted.Alpha(0.35),
+		Label:          "删除视频",
+	}, func() {
+		ui.Column(c).Fill().Padding(8, 16, 20, 16).Gap(10).Children(func() {
+			ui.Text(c, "删除视频文件").FontSize(17).Bold().TextColor(pal.TextPrimary)
+			ui.Text(c, snap.Item.Title).FontSize(14).FontWeight(600).TextColor(pal.TextPrimary).MaxLines(2).Ellipsis("...")
+			ui.Text(c, "将从设备存储中永久删除该文件，此操作无法撤销。").FontSize(12).TextColor(pal.TextMuted)
+			ui.Spacer(c)
+			ui.Row(c).FillWidth().Gap(10).Children(func() {
+				if ui.Button(c, "取消").Grow(1).Height(42).Radius(10).
+					Background(pal.BgElevated).TextColor(pal.TextPrimary).FontSize(14).FontWeight(600).Clicked() {
+					v.deleteOpen = false
+					v.resetHUDTimer(now)
+				}
+				if ui.Button(c, "永久删除").Grow(1).Height(42).Radius(10).
+					Background(pal.Danger).TextColor(ui.Hex("#FFFFFF")).FontSize(14).FontWeight(600).
+					Disabled(v.deleting).Clicked() && !v.deleting {
+					v.deleteOpen = false
+					v.deleting = true
+					v.resetHUDTimer(now)
+					v.deleteCurrentAsync(now)
+				}
+			})
+		})
+	})
+}
+
 func (v *View) renderToast(c *ui.Context, top, right, left float32, pal theme.Palette) {
 	ui.Row(c).Absolute().Left(left + 16).Right(right + 16).Top(top + 60).Justify(ui.Center).Children(func() {
 		ui.Row(c).Padding(6, 14).Radius(16).
@@ -615,6 +678,7 @@ func playerIconButton(c *ui.Context, icon *ui.SVG, size, iconSize float32, bg, f
 	el := ui.ButtonBase(c).
 		Size(size, size).
 		Radius(size / 2).
+		Shrink(0).
 		Background(bg).
 		TextColor(fg).
 		Label(label)
@@ -657,7 +721,7 @@ func (v *View) scheduleTimers(c *ui.Context, now time.Time) {
 		}
 	}
 
-	if v.hudVisible && !v.scrubbing && !v.speedOpen && !v.modeOpen {
+	if v.hudVisible && !v.scrubbing && !v.speedOpen && !v.modeOpen && !v.deleteOpen {
 		if !now.Before(v.hudHideAt) {
 			v.hudVisible = false
 			c.Invalidate()
@@ -731,12 +795,60 @@ func (v *View) setBackgroundPlayAsync(enabled bool) {
 	v.triggerAsync(func() { _ = v.ctrl.SetBackgroundPlay(context.Background(), enabled) })
 }
 
+func (v *View) deleteCurrentAsync(now time.Time) {
+	inv := v.invalidate
+	go func() {
+		outcome, err := v.ctrl.DeleteCurrent(context.Background())
+		v.enqueue(func() {
+			v.deleting = false
+			switch {
+			case errors.Is(err, androidmedia.ErrWritePermissionRequired):
+				v.toastText = "请重新授权该文件夹写入权限后再删除"
+				v.toastHideAt = now.Add(3 * time.Second)
+			case err != nil:
+				v.toastText = "删除视频失败"
+				v.toastHideAt = now.Add(2 * time.Second)
+			case outcome.Deleted && outcome.QueueEmpty:
+				if v.OnBackToLibrary != nil {
+					v.OnBackToLibrary()
+				}
+			case outcome.Deleted:
+				v.toastText = "已永久删除视频"
+				v.toastHideAt = now.Add(toastDuration)
+			}
+		})
+		if inv != nil {
+			inv()
+		}
+	}()
+}
+
+func (v *View) enqueue(fn func()) {
+	v.pendingMu.Lock()
+	v.pending = append(v.pending, fn)
+	v.pendingMu.Unlock()
+}
+
+func (v *View) drainPending() {
+	v.pendingMu.Lock()
+	fns := v.pending
+	v.pending = nil
+	v.pendingMu.Unlock()
+	for _, fn := range fns {
+		fn()
+	}
+}
+
 func (v *View) toggleScaleModeAsync() {
 	v.triggerAsync(func() { _ = v.ctrl.ToggleScaleMode(context.Background()) })
 }
 
 func (v *View) toggleOrientationAsync() {
 	v.triggerAsync(func() { _ = v.ctrl.ToggleOrientation(context.Background()) })
+}
+
+func formatRate(rate float64) string {
+	return strconv.FormatFloat(rate, 'f', -1, 64) + "x"
 }
 
 func formatClock(ms int64) string {

@@ -41,6 +41,7 @@ type Video struct {
 	Height     int
 	SizeBytes  int64
 	ModifiedAt int64
+	CapturedAt int64
 	ThumbPath  string
 }
 
@@ -77,6 +78,7 @@ type SortField string
 
 const (
 	SortByModified SortField = "modified"
+	SortByCaptured SortField = "captured"
 	SortByTitle    SortField = "title"
 	SortByDuration SortField = "duration"
 	SortBySize     SortField = "size"
@@ -126,7 +128,8 @@ type Repository interface {
 	ListVideos(ctx context.Context, sourceID string) ([]Video, error)
 	SyncSourceVideos(ctx context.Context, sourceID string, upserts []Video, deleteURIs []string) error
 	UpdateVideoThumb(ctx context.Context, contentURI, thumbPath string) error
-	UpdateVideoMeta(ctx context.Context, contentURI string, durationMS int64, width, height int) error
+	UpdateVideoMeta(ctx context.Context, contentURI string, durationMS int64, width, height int, capturedAt int64) error
+	DeleteVideoByURI(ctx context.Context, contentURI string) error
 
 	GetPlaybackStates(ctx context.Context) (map[string]PlaybackState, error)
 	UpsertPlaybackState(ctx context.Context, state PlaybackState) error

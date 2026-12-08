@@ -196,6 +196,11 @@ var (
   <rect x="16.5" y="13.5" width="4" height="6" rx="1.6" stroke="currentColor" stroke-width="1.9"/>
   <path d="M4.2 4.2L19.8 19.8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
 </svg>`)
+
+	Camera = mustSVG(`<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M4 8.5C4 7.4 4.9 6.5 6 6.5H8.2L9.6 4.7C9.9 4.3 10.4 4 10.9 4H13.1C13.6 4 14.1 4.3 14.4 4.7L15.8 6.5H18C19.1 6.5 20 7.4 20 8.5V17.5C20 18.6 19.1 19.5 18 19.5H6C4.9 19.5 4 18.6 4 17.5V8.5Z" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>
+  <circle cx="12" cy="13" r="3.4" stroke="currentColor" stroke-width="1.9"/>
+</svg>`)
 )
 
 func mustSVG(raw string) *ui.SVG {

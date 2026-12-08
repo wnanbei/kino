@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 )
 
 const (
@@ -55,6 +56,7 @@ var schemaStatements = []string{
 		height       INTEGER NOT NULL DEFAULT 0,
 		size_bytes   INTEGER NOT NULL DEFAULT 0,
 		modified_at  INTEGER NOT NULL DEFAULT 0,
+		captured_at  INTEGER NOT NULL DEFAULT 0,
 		thumb_path   TEXT NOT NULL DEFAULT ''
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_videos_source_id ON videos(source_id)`,
@@ -83,7 +85,24 @@ func OpenSQLite(ctx context.Context, dbPath string) (*SQLiteStore, error) {
 			return nil, fmt.Errorf("init schema: %w", err)
 		}
 	}
+	if err := migrateVideosSchema(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate schema: %w", err)
+	}
 	return &SQLiteStore{db: db}, nil
+}
+
+func migrateVideosSchema(ctx context.Context, db sqlDriver) error {
+	cols, err := db.Query(ctx, `PRAGMA table_info(videos)`)
+	if err != nil {
+		return err
+	}
+	for _, row := range cols {
+		if len(row) > 1 && strings.EqualFold(asString(row[1]), "captured_at") {
+			return nil
+		}
+	}
+	return db.Execute(ctx, `ALTER TABLE videos ADD COLUMN captured_at INTEGER NOT NULL DEFAULT 0`)
 }
 
 func (s *SQLiteStore) Close() error {
@@ -150,13 +169,13 @@ func (s *SQLiteStore) ListVideos(ctx context.Context, sourceID string) ([]Video,
 	)
 	if sourceID == "" {
 		values, err = s.db.Query(ctx,
-			`SELECT id, source_id, content_uri, title, duration_ms, width, height, size_bytes, modified_at, thumb_path
+			`SELECT id, source_id, content_uri, title, duration_ms, width, height, size_bytes, modified_at, captured_at, thumb_path
 			 FROM videos
 			 ORDER BY modified_at DESC, title ASC`,
 		)
 	} else {
 		values, err = s.db.Query(ctx,
-			`SELECT id, source_id, content_uri, title, duration_ms, width, height, size_bytes, modified_at, thumb_path
+			`SELECT id, source_id, content_uri, title, duration_ms, width, height, size_bytes, modified_at, captured_at, thumb_path
 			 FROM videos
 			 WHERE source_id = ?
 			 ORDER BY modified_at DESC, title ASC`,
@@ -178,7 +197,8 @@ func (s *SQLiteStore) ListVideos(ctx context.Context, sourceID string) ([]Video,
 			Height:     int(asInt64(r[6])),
 			SizeBytes:  asInt64(r[7]),
 			ModifiedAt: asInt64(r[8]),
-			ThumbPath:  asString(r[9]),
+			CapturedAt: asInt64(r[9]),
+			ThumbPath:  asString(r[10]),
 		})
 	}
 	return out, nil
@@ -194,8 +214,8 @@ func (s *SQLiteStore) SyncSourceVideos(ctx context.Context, sourceID string, ups
 	}
 	for _, v := range upserts {
 		stmts = append(stmts, sqlStatement{
-			SQL: `INSERT INTO videos (id, source_id, content_uri, title, duration_ms, width, height, size_bytes, modified_at, thumb_path)
-			      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			SQL: `INSERT INTO videos (id, source_id, content_uri, title, duration_ms, width, height, size_bytes, modified_at, captured_at, thumb_path)
+			      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			      ON CONFLICT(content_uri) DO UPDATE SET
 			          source_id   = excluded.source_id,
 			          title       = excluded.title,
@@ -204,10 +224,11 @@ func (s *SQLiteStore) SyncSourceVideos(ctx context.Context, sourceID string, ups
 			          height      = CASE WHEN excluded.height > 0 THEN excluded.height ELSE videos.height END,
 			          size_bytes  = excluded.size_bytes,
 			          modified_at = excluded.modified_at,
+			          captured_at = CASE WHEN excluded.captured_at > 0 THEN excluded.captured_at ELSE videos.captured_at END,
 			          thumb_path  = CASE WHEN excluded.thumb_path <> '' THEN excluded.thumb_path ELSE videos.thumb_path END`,
 			Args: []any{
 				v.ID, sourceID, v.ContentURI, v.Title,
-				v.DurationMS, v.Width, v.Height, v.SizeBytes, v.ModifiedAt, v.ThumbPath,
+				v.DurationMS, v.Width, v.Height, v.SizeBytes, v.ModifiedAt, v.CapturedAt, v.ThumbPath,
 			},
 		})
 	}
@@ -221,11 +242,27 @@ func (s *SQLiteStore) UpdateVideoThumb(ctx context.Context, contentURI, thumbPat
 	)
 }
 
-func (s *SQLiteStore) UpdateVideoMeta(ctx context.Context, contentURI string, durationMS int64, width, height int) error {
+func (s *SQLiteStore) UpdateVideoMeta(ctx context.Context, contentURI string, durationMS int64, width, height int, capturedAt int64) error {
 	return s.db.Execute(ctx,
-		`UPDATE videos SET duration_ms = ?, width = ?, height = ? WHERE content_uri = ?`,
-		durationMS, width, height, contentURI,
+		`UPDATE videos SET
+			duration_ms = CASE WHEN ? > 0 THEN ? ELSE duration_ms END,
+			width       = CASE WHEN ? > 0 THEN ? ELSE width END,
+			height      = CASE WHEN ? > 0 THEN ? ELSE height END,
+			captured_at = CASE WHEN ? > 0 THEN ? ELSE captured_at END
+		 WHERE content_uri = ?`,
+		durationMS, durationMS,
+		width, width,
+		height, height,
+		capturedAt, capturedAt,
+		contentURI,
 	)
+}
+
+func (s *SQLiteStore) DeleteVideoByURI(ctx context.Context, contentURI string) error {
+	return s.db.Transaction(ctx, []sqlStatement{
+		{SQL: `DELETE FROM videos WHERE content_uri = ?`, Args: []any{contentURI}},
+		{SQL: `DELETE FROM playback_state WHERE content_uri = ?`, Args: []any{contentURI}},
+	})
 }
 
 func (s *SQLiteStore) GetPlaybackStates(ctx context.Context) (map[string]PlaybackState, error) {
@@ -299,7 +336,7 @@ func (s *SQLiteStore) GetPreferences(ctx context.Context) (Preferences, error) {
 			}
 		case prefSortField:
 			switch SortField(v) {
-			case SortByModified, SortByTitle, SortByDuration, SortBySize:
+			case SortByModified, SortByCaptured, SortByTitle, SortByDuration, SortBySize:
 				prefs.SortField = SortField(v)
 			}
 		case prefSortDirection:

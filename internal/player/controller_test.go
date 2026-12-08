@@ -2,6 +2,7 @@ package player
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -263,5 +264,91 @@ func TestControllerPlaybackModesAndShuffle(t *testing.T) {
 	ctrl.HandleBackendState(ctx, BackendState{Ready: true, Playing: false, Ended: true, PositionMS: 30000, DurationMS: 30000})
 	if len(be.opened) != openedBefore || len(be.seeks) != seeksBefore || be.playCount != playsBefore {
 		t.Fatalf("stop expected no seek/play/open on end")
+	}
+}
+
+type fakeDeleter struct {
+	deletedURIs []string
+	res         bool
+	err         error
+}
+
+func (d *fakeDeleter) DeleteVideo(_ context.Context, contentURI string) (bool, error) {
+	if d.err != nil {
+		return false, d.err
+	}
+	if d.res {
+		d.deletedURIs = append(d.deletedURIs, contentURI)
+	}
+	return d.res, nil
+}
+
+func TestControllerDeleteCurrent(t *testing.T) {
+	ctx := context.Background()
+	repo := store.NewMemoryStore()
+	_ = repo.UpsertSource(ctx, store.Source{ID: "s1", Kind: store.SourceFolder, URIOrBucket: "tree", DisplayName: "Clips", Status: store.SourceOK})
+	_ = repo.SyncSourceVideos(ctx, "s1", []store.Video{
+		{ID: "1", SourceID: "s1", ContentURI: "u1", Title: "one.mp4", DurationMS: 30000},
+		{ID: "2", SourceID: "s1", ContentURI: "u2", Title: "two.mp4", DurationMS: 40000},
+	}, nil)
+
+	be := &fakeBackend{}
+	del := &fakeDeleter{res: true}
+	ctrl := NewController(repo, be, nil)
+	ctrl.SetDeleter(del)
+
+	v1 := library.VideoItem{Video: store.Video{ID: "1", SourceID: "s1", ContentURI: "u1", Title: "one.mp4", DurationMS: 30000}}
+	v2 := library.VideoItem{Video: store.Video{ID: "2", SourceID: "s1", ContentURI: "u2", Title: "two.mp4", DurationMS: 40000}}
+
+	_ = ctrl.Open(ctx, v1, []library.VideoItem{v1, v2})
+
+	// Cancelled deletion keeps repo and queue intact.
+	del.res = false
+	out, err := ctrl.DeleteCurrent(ctx)
+	if err != nil || out.Deleted || out.QueueEmpty {
+		t.Fatalf("expected cancelled delete outcome, got %+v, err=%v", out, err)
+	}
+	vids, _ := repo.ListVideos(ctx, "")
+	if len(vids) != 2 || ctrl.Snapshot().Item.ContentURI != "u1" {
+		t.Fatalf("expected repo and current item untouched on cancel")
+	}
+
+	// Error keeps repo and queue intact.
+	del.err = errors.New("permission denied")
+	out, err = ctrl.DeleteCurrent(ctx)
+	if err == nil || out.Deleted {
+		t.Fatalf("expected error on delete failure, got %+v, err=%v", out, err)
+	}
+	vids, _ = repo.ListVideos(ctx, "")
+	if len(vids) != 2 {
+		t.Fatalf("expected repo untouched on error")
+	}
+
+	// Successful deletion of u1 pauses, deletes from repo, and advances to u2.
+	del.err = nil
+	del.res = true
+	out, err = ctrl.DeleteCurrent(ctx)
+	if err != nil || !out.Deleted || out.QueueEmpty {
+		t.Fatalf("expected Deleted=true, QueueEmpty=false, got %+v, err=%v", out, err)
+	}
+	if ctrl.Snapshot().Item.ContentURI != "u2" {
+		t.Fatalf("expected current item advanced to u2, got %s", ctrl.Snapshot().Item.ContentURI)
+	}
+	vids, _ = repo.ListVideos(ctx, "")
+	if len(vids) != 1 || vids[0].ContentURI != "u2" {
+		t.Fatalf("expected only u2 remaining in repo, got %+v", vids)
+	}
+
+	// Deleting the last remaining video u2 stops playback and returns QueueEmpty=true.
+	out, err = ctrl.DeleteCurrent(ctx)
+	if err != nil || !out.Deleted || !out.QueueEmpty {
+		t.Fatalf("expected Deleted=true, QueueEmpty=true, got %+v, err=%v", out, err)
+	}
+	if ctrl.Snapshot().Active || be.stopCount == 0 {
+		t.Fatalf("expected controller stopped when queue becomes empty")
+	}
+	vids, _ = repo.ListVideos(ctx, "")
+	if len(vids) != 0 {
+		t.Fatalf("expected 0 videos remaining, got %+v", vids)
 	}
 }

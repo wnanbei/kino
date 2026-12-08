@@ -128,6 +128,10 @@ func (v *View) ApplyThumbResult(uri, thumbPath string, meta androidmedia.VideoMe
 			v.videos[i].Height = meta.Height
 			updated = true
 		}
+		if meta.CapturedAt > 0 {
+			v.videos[i].CapturedAt = meta.CapturedAt
+			updated = true
+		}
 	}
 	if updated {
 		v.filteredDirty = true
@@ -428,7 +432,7 @@ func (v *View) renderVideoGrid(c *ui.Context, items []library.VideoItem, p theme
 			thumbBox.Children(func() {
 				var bmp *ui.Bitmap
 				if v.thumbs != nil {
-					bmp = v.thumbs.Get(item.ContentURI, item.ThumbPath, item.DurationMS == 0)
+					bmp = v.thumbs.Get(item.ContentURI, item.ThumbPath, item.DurationMS == 0 || item.CapturedAt == 0)
 				}
 				if bmp != nil {
 					ui.Image(c, bmp).Fill().Fit(ui.Cover)
@@ -575,7 +579,7 @@ func (v *View) renderAlbumPickerSheet(c *ui.Context, p theme.Palette) {
 
 func (v *View) renderSortSheet(c *ui.Context, p theme.Palette) {
 	sheet.Show(c, &v.sortSheetOpen, sheet.Options{
-		HeightFraction: 0.54,
+		HeightFraction: 0.62,
 		Background:     p.BgSurface,
 		Border:         p.Border,
 		Grabber:        p.TextMuted.Alpha(0.35),
@@ -635,6 +639,7 @@ func (v *View) renderSortSheet(c *ui.Context, p theme.Palette) {
 					icon  *ui.SVG
 				}{
 					{store.SortByModified, "修改时间", icons.Clock},
+					{store.SortByCaptured, "拍摄时间", icons.Camera},
 					{store.SortByTitle, "文件名称", icons.TextLines},
 					{store.SortByDuration, "视频时长", icons.Film},
 					{store.SortBySize, "文件大小", icons.HardDrive},

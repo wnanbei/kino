@@ -183,9 +183,9 @@ func TestLibraryViewSortingAndPersistence(t *testing.T) {
 		AddedAt:     1,
 	})
 	_ = repo.SyncSourceVideos(ctx, "src-1", []store.Video{
-		{ID: "v1", SourceID: "src-1", ContentURI: "u1", Title: "zeta.mp4", DurationMS: 300000, SizeBytes: 100, ModifiedAt: 100},
-		{ID: "v2", SourceID: "src-1", ContentURI: "u2", Title: "alpha.mp4", DurationMS: 100000, SizeBytes: 500, ModifiedAt: 300},
-		{ID: "v3", SourceID: "src-1", ContentURI: "u3", Title: "mid.mp4", DurationMS: 200000, SizeBytes: 250, ModifiedAt: 200},
+		{ID: "v1", SourceID: "src-1", ContentURI: "u1", Title: "zeta.mp4", DurationMS: 300000, SizeBytes: 100, ModifiedAt: 100, CapturedAt: 500},
+		{ID: "v2", SourceID: "src-1", ContentURI: "u2", Title: "alpha.mp4", DurationMS: 100000, SizeBytes: 500, ModifiedAt: 300, CapturedAt: 0}, // fallback to ModifiedAt=300
+		{ID: "v3", SourceID: "src-1", ContentURI: "u3", Title: "mid.mp4", DurationMS: 200000, SizeBytes: 250, ModifiedAt: 200, CapturedAt: 400},
 	}, nil)
 
 	svc := library.NewService(repo, &stubProvider{})
@@ -260,18 +260,35 @@ func TestLibraryViewSortingAndPersistence(t *testing.T) {
 	tt.Frame()
 	assertOrder([]string{"zeta.mp4", "mid.mp4", "alpha.mp4"})
 
+	// Switch to 拍摄时间 + 倒序 (CapturedAt DESC: zeta 500, mid 400, alpha fallback 300).
+	if err := tt.Click("拍摄时间"); err != nil {
+		t.Fatalf("Click 拍摄时间: %v", err)
+	}
+	if err := tt.Click("倒序"); err != nil {
+		t.Fatalf("Click 倒序: %v", err)
+	}
+	tt.Frame()
+	assertOrder([]string{"zeta.mp4", "mid.mp4", "alpha.mp4"})
+
+	// Switch to 拍摄时间 + 正序 (alpha 300, mid 400, zeta 500).
+	if err := tt.Click("正序"); err != nil {
+		t.Fatalf("Click 正序: %v", err)
+	}
+	tt.Frame()
+	assertOrder([]string{"alpha.mp4", "mid.mp4", "zeta.mp4"})
+
 	// Verify persisted preferences.
 	deadline := time.Now().Add(time.Second)
 	var saved store.Preferences
 	for time.Now().Before(deadline) {
 		saved, _ = repo.GetPreferences(ctx)
-		if saved.SortField == store.SortBySize && saved.SortDirection == store.SortAsc {
+		if saved.SortField == store.SortByCaptured && saved.SortDirection == store.SortAsc {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if saved.SortField != store.SortBySize || saved.SortDirection != store.SortAsc {
-		t.Fatalf("expected SortBySize + SortAsc persisted, got %+v", saved)
+	if saved.SortField != store.SortByCaptured || saved.SortDirection != store.SortAsc {
+		t.Fatalf("expected SortByCaptured + SortAsc persisted, got %+v", saved)
 	}
 }
 

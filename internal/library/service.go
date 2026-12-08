@@ -318,13 +318,14 @@ func ComputeDiff(sourceID string, existing []store.Video, scanned []androidmedia
 				Height:     sc.Height,
 				SizeBytes:  sc.SizeBytes,
 				ModifiedAt: sc.ModifiedAt,
+				CapturedAt: sc.CapturedAt,
 			})
 			continue
 		}
 
-		// File unchanged: skip DB write unless incoming metadata newly provides duration/dimensions.
+		// File unchanged: skip DB write unless incoming metadata newly provides duration/dimensions/capturedAt.
 		unchanged := prev.ModifiedAt == sc.ModifiedAt && prev.SizeBytes == sc.SizeBytes && prev.Title == sc.Title
-		newMeta := (prev.DurationMS == 0 && sc.DurationMS > 0) || (prev.Width == 0 && sc.Width > 0)
+		newMeta := (prev.DurationMS == 0 && sc.DurationMS > 0) || (prev.Width == 0 && sc.Width > 0) || (prev.CapturedAt == 0 && sc.CapturedAt > 0)
 		if unchanged && !newMeta {
 			continue
 		}
@@ -342,6 +343,9 @@ func ComputeDiff(sourceID string, existing []store.Video, scanned []androidmedia
 		}
 		if sc.Height > 0 {
 			next.Height = sc.Height
+		}
+		if sc.CapturedAt > 0 {
+			next.CapturedAt = sc.CapturedAt
 		}
 		// Keep prev.ThumbPath if the underlying file timestamp and byte size are unchanged.
 		if prev.ModifiedAt != sc.ModifiedAt || prev.SizeBytes != sc.SizeBytes {
@@ -368,9 +372,9 @@ func (s *Service) UpdateVideoThumb(ctx context.Context, contentURI, thumbPath st
 	return s.repo.UpdateVideoThumb(ctx, contentURI, thumbPath)
 }
 
-// UpdateVideoMeta persists probed duration and dimensions for a video.
-func (s *Service) UpdateVideoMeta(ctx context.Context, contentURI string, durationMS int64, width, height int) error {
-	return s.repo.UpdateVideoMeta(ctx, contentURI, durationMS, width, height)
+// UpdateVideoMeta persists probed duration, dimensions, and capture timestamp for a video.
+func (s *Service) UpdateVideoMeta(ctx context.Context, contentURI string, durationMS int64, width, height int, capturedAt int64) error {
+	return s.repo.UpdateVideoMeta(ctx, contentURI, durationMS, width, height, capturedAt)
 }
 
 // MoveTaskToBack minimizes the Android activity without stopping playback.
@@ -447,6 +451,14 @@ func FilterAndSortVideos(videos []store.Video, playback map[string]store.Playbac
 				}
 				return a.SizeBytes > b.SizeBytes
 			}
+		case store.SortByCaptured:
+			ca, cb := effectiveCapturedAt(a.Video), effectiveCapturedAt(b.Video)
+			if ca != cb {
+				if asc {
+					return ca < cb
+				}
+				return ca > cb
+			}
 		default: // store.SortByModified
 			if a.ModifiedAt != b.ModifiedAt {
 				if asc {
@@ -467,6 +479,13 @@ func FilterAndSortVideos(videos []store.Video, playback map[string]store.Playbac
 		return a.ContentURI < b.ContentURI
 	})
 	return items
+}
+
+func effectiveCapturedAt(v store.Video) int64 {
+	if v.CapturedAt > 0 {
+		return v.CapturedAt
+	}
+	return v.ModifiedAt
 }
 
 // FormatDuration formats milliseconds as MM:SS or H:MM:SS.

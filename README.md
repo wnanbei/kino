@@ -12,11 +12,11 @@ gofmt -l .
 go vet ./...
 go test -race -count=1 ./...
 
-# Build Android arm64 APK & AAB
-go run github.com/egoist/mygo/cmd/mygo@v0.11.1 build -platform android/arm64
+# Build Android arm64 APK & AAB (uses ~/.config/kino/signing.env if present, matching GitHub Releases)
+./scripts/build-android.sh
 
 # Install to a connected device
-adb install -r build/android/kino-0.1.0.apk
+adb install -r build/android/kino-0.2.0.apk
 ```
 
 ## CI & Release

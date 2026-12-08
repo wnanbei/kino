@@ -162,7 +162,7 @@ func TestAddFolderAndIncrementalDiffAndRevocation(t *testing.T) {
 	if err := repo.UpdateVideoThumb(ctx, tree+"/doc/1.mp4", "/cache/thumbs/1.jpg"); err != nil {
 		t.Fatalf("UpdateVideoThumb: %v", err)
 	}
-	if err := repo.UpdateVideoMeta(ctx, tree+"/doc/1.mp4", 90000, 1920, 1080); err != nil {
+	if err := repo.UpdateVideoMeta(ctx, tree+"/doc/1.mp4", 90000, 1920, 1080, 0); err != nil {
 		t.Fatalf("UpdateVideoMeta: %v", err)
 	}
 	if err := repo.UpsertPlaybackState(ctx, store.PlaybackState{
@@ -173,10 +173,10 @@ func TestAddFolderAndIncrementalDiffAndRevocation(t *testing.T) {
 		t.Fatalf("UpsertPlaybackState: %v", err)
 	}
 
-	// Incremental refresh: 1.mp4 unchanged (preserves thumb & duration), 2.mp4 removed, 3.mp4 added.
+	// Incremental refresh: 1.mp4 unchanged (preserves thumb & duration, backfills newly provided CapturedAt), 2.mp4 removed, 3.mp4 added.
 	prov.folderScans[tree] = androidmedia.FolderScanResult{
 		Videos: []androidmedia.ScannedVideo{
-			{ContentURI: tree + "/doc/1.mp4", Title: "01.mp4", SizeBytes: 100, ModifiedAt: 1000},
+			{ContentURI: tree + "/doc/1.mp4", Title: "01.mp4", SizeBytes: 100, ModifiedAt: 1000, CapturedAt: 850},
 			{ContentURI: tree + "/doc/3.mp4", Title: "03.mp4", SizeBytes: 300, ModifiedAt: 3000},
 		},
 	}
@@ -193,8 +193,8 @@ func TestAddFolderAndIncrementalDiffAndRevocation(t *testing.T) {
 			got1 = &videos[i]
 		}
 	}
-	if got1 == nil || got1.ThumbPath != "/cache/thumbs/1.jpg" || got1.DurationMS != 90000 {
-		t.Fatalf("unchanged video lost cached thumb/meta: %+v", got1)
+	if got1 == nil || got1.ThumbPath != "/cache/thumbs/1.jpg" || got1.DurationMS != 90000 || got1.CapturedAt != 850 {
+		t.Fatalf("unchanged video lost cached thumb/meta or failed CapturedAt backfill: %+v", got1)
 	}
 
 	// Revoked permission marks source revoked without crashing or losing playback state.
@@ -233,10 +233,10 @@ func TestAddFolderAndIncrementalDiffAndRevocation(t *testing.T) {
 
 func TestFilterAndSortAndFormatDuration(t *testing.T) {
 	videos := []store.Video{
-		{ID: "1", SourceID: "s1", ContentURI: "u1", Title: "zeta.mp4", DurationMS: 100000, SizeBytes: 500, ModifiedAt: 100},
-		{ID: "2", SourceID: "s2", ContentURI: "u2", Title: "Alpha.mp4", DurationMS: 50000, SizeBytes: 300, ModifiedAt: 200},
-		{ID: "3", SourceID: "s1", ContentURI: "u3", Title: "beta.mp4", DurationMS: 20000, SizeBytes: 900, ModifiedAt: 300},
-		{ID: "4", SourceID: "s1", ContentURI: "u4", Title: "gamma.mp4", DurationMS: 60000, SizeBytes: 100, ModifiedAt: 250},
+		{ID: "1", SourceID: "s1", ContentURI: "u1", Title: "zeta.mp4", DurationMS: 100000, SizeBytes: 500, ModifiedAt: 100, CapturedAt: 400},
+		{ID: "2", SourceID: "s2", ContentURI: "u2", Title: "Alpha.mp4", DurationMS: 50000, SizeBytes: 300, ModifiedAt: 200, CapturedAt: 0}, // fallback to ModifiedAt=200
+		{ID: "3", SourceID: "s1", ContentURI: "u3", Title: "beta.mp4", DurationMS: 20000, SizeBytes: 900, ModifiedAt: 300, CapturedAt: 150},
+		{ID: "4", SourceID: "s1", ContentURI: "u4", Title: "gamma.mp4", DurationMS: 60000, SizeBytes: 100, ModifiedAt: 250, CapturedAt: 350},
 	}
 	playback := map[string]store.PlaybackState{
 		"u1": {ContentURI: "u1", PositionMS: 25000, DurationMS: 100000},
@@ -262,6 +262,8 @@ func TestFilterAndSortAndFormatDuration(t *testing.T) {
 		{"default empty spec", SortSpec{}, []string{"beta.mp4", "gamma.mp4", "Alpha.mp4", "zeta.mp4"}},
 		{"modified desc", SortSpec{Field: store.SortByModified, Direction: store.SortDesc}, []string{"beta.mp4", "gamma.mp4", "Alpha.mp4", "zeta.mp4"}},
 		{"modified asc", SortSpec{Field: store.SortByModified, Direction: store.SortAsc}, []string{"zeta.mp4", "Alpha.mp4", "gamma.mp4", "beta.mp4"}},
+		{"captured desc", SortSpec{Field: store.SortByCaptured, Direction: store.SortDesc}, []string{"zeta.mp4", "gamma.mp4", "Alpha.mp4", "beta.mp4"}},
+		{"captured asc", SortSpec{Field: store.SortByCaptured, Direction: store.SortAsc}, []string{"beta.mp4", "Alpha.mp4", "gamma.mp4", "zeta.mp4"}},
 		{"title asc", SortSpec{Field: store.SortByTitle, Direction: store.SortAsc}, []string{"Alpha.mp4", "beta.mp4", "gamma.mp4", "zeta.mp4"}},
 		{"title desc", SortSpec{Field: store.SortByTitle, Direction: store.SortDesc}, []string{"zeta.mp4", "gamma.mp4", "beta.mp4", "Alpha.mp4"}},
 		{"duration asc", SortSpec{Field: store.SortByDuration, Direction: store.SortAsc}, []string{"beta.mp4", "Alpha.mp4", "gamma.mp4", "zeta.mp4"}},
