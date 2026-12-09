@@ -6,8 +6,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/wnanbei/kino/internal/store"
@@ -377,6 +379,137 @@ func (s *Service) UpdateVideoMeta(ctx context.Context, contentURI string, durati
 	return s.repo.UpdateVideoMeta(ctx, contentURI, durationMS, width, height, capturedAt)
 }
 
+// DeleteVideosResult summarizes a batch video deletion across storage and index.
+type DeleteVideosResult struct {
+	DeletedURIs             []string
+	FailedCount             int
+	Cancelled               bool
+	WritePermissionRequired bool
+}
+
+// DeleteVideos permanently deletes the selected videos from device storage, removes
+// deleted entries from the repository, and cleans up cached thumbnails.
+func (s *Service) DeleteVideos(ctx context.Context, videos []store.Video) (DeleteVideosResult, error) {
+	if len(videos) == 0 {
+		return DeleteVideosResult{}, nil
+	}
+	seen := make(map[string]bool, len(videos))
+	uris := make([]string, 0, len(videos))
+	thumbs := make(map[string]string, len(videos))
+	for _, v := range videos {
+		if v.ContentURI == "" || seen[v.ContentURI] {
+			continue
+		}
+		seen[v.ContentURI] = true
+		uris = append(uris, v.ContentURI)
+		if v.ThumbPath != "" {
+			thumbs[v.ContentURI] = v.ThumbPath
+		}
+	}
+	if len(uris) == 0 {
+		return DeleteVideosResult{}, nil
+	}
+
+	res, err := s.provider.DeleteVideos(ctx, uris)
+	if err != nil {
+		return DeleteVideosResult{}, err
+	}
+
+	deletedSet := make(map[string]bool, len(res.DeletedURIs))
+	for _, uri := range res.DeletedURIs {
+		deletedSet[uri] = true
+		if s.repo != nil {
+			_ = s.repo.DeleteVideoByURI(ctx, uri)
+		}
+		if tp := thumbs[uri]; tp != "" {
+			_ = os.Remove(tp)
+		}
+	}
+
+	failed := 0
+	if !res.Cancelled {
+		failed = len(uris) - len(deletedSet)
+	}
+	return DeleteVideosResult{
+		DeletedURIs:             res.DeletedURIs,
+		FailedCount:             failed,
+		Cancelled:               res.Cancelled,
+		WritePermissionRequired: res.WritePermissionRequired,
+	}, nil
+}
+
+// BackfillMetadata probes DurationMS and CapturedAt for videos missing either field,
+// persisting newly discovered values to the repository.
+func (s *Service) BackfillMetadata(ctx context.Context, videos []store.Video, skip map[string]bool, onProgress func(done, total int)) (probed []string, updated int) {
+	var todo []store.Video
+	for _, v := range videos {
+		if v.ContentURI == "" || (skip != nil && skip[v.ContentURI]) {
+			continue
+		}
+		if v.DurationMS == 0 || v.CapturedAt == 0 {
+			todo = append(todo, v)
+		}
+	}
+	total := len(todo)
+	if total == 0 {
+		return nil, 0
+	}
+
+	type probeOutcome struct {
+		uri     string
+		updated bool
+	}
+
+	jobs := make(chan store.Video, total)
+	for _, v := range todo {
+		jobs <- v
+	}
+	close(jobs)
+
+	results := make(chan probeOutcome, total)
+	workers := min(3, total)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for v := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				meta, err := s.provider.ExtractMetadata(ctx, v.ContentURI)
+				if err != nil {
+					results <- probeOutcome{uri: v.ContentURI}
+					continue
+				}
+				hasNew := (v.DurationMS == 0 && meta.DurationMS > 0) || (v.CapturedAt == 0 && meta.CapturedAt > 0) || (v.Width == 0 && meta.Width > 0)
+				if hasNew && s.repo != nil {
+					_ = s.repo.UpdateVideoMeta(ctx, v.ContentURI, meta.DurationMS, meta.Width, meta.Height, meta.CapturedAt)
+				}
+				results <- probeOutcome{uri: v.ContentURI, updated: hasNew}
+			}
+		}()
+	}
+
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+
+	done := 0
+	for r := range results {
+		done++
+		probed = append(probed, r.uri)
+		if r.updated {
+			updated++
+		}
+		if onProgress != nil {
+			onProgress(done, total)
+		}
+	}
+	return probed, updated
+}
+
 // MoveTaskToBack minimizes the Android activity without stopping playback.
 func (s *Service) MoveTaskToBack(ctx context.Context) error {
 	return s.provider.MoveTaskToBack(ctx)
@@ -501,6 +634,28 @@ func FormatDuration(ms int64) string {
 		return fmt.Sprintf("%d:%02d:%02d", h, m, sec)
 	}
 	return fmt.Sprintf("%02d:%02d", m, sec)
+}
+
+// FormatSize formats byte counts into a compact human-readable string (B, KB, MB, GB).
+func FormatSize(bytes int64) string {
+	if bytes <= 0 {
+		return "0 B"
+	}
+	const (
+		kb = 1024
+		mb = 1024 * kb
+		gb = 1024 * mb
+	)
+	switch {
+	case bytes >= gb:
+		return fmt.Sprintf("%.2f GB", float64(bytes)/float64(gb))
+	case bytes >= mb:
+		return fmt.Sprintf("%.1f MB", float64(bytes)/float64(mb))
+	case bytes >= kb:
+		return fmt.Sprintf("%.1f KB", float64(bytes)/float64(kb))
+	default:
+		return fmt.Sprintf("%d B", bytes)
+	}
 }
 
 // CacheKey returns a stable filename-safe key for a video URI.

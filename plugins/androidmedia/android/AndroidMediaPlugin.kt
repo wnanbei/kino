@@ -67,6 +67,7 @@ class AndroidMediaPlugin : MyGoPlugin {
             "getThumbnail" -> getThumbnail(args, reply)
             "extractMetadata" -> extractMetadata(args, reply)
             "deleteVideo" -> deleteVideo(args, reply)
+            "deleteVideos" -> deleteVideos(args, reply)
             "moveTaskToBack" -> moveTaskToBack(reply)
             "setOrientation" -> setOrientation(args, reply)
             "setKeepScreenOn" -> setKeepScreenOn(args, reply)
@@ -590,6 +591,164 @@ class AndroidMediaPlugin : MyGoPlugin {
             } catch (e: Exception) {
                 reply.failure(PluginFailure("DeleteFailed", e.message ?: e.toString()))
             }
+        }
+    }
+
+    private fun deleteVideos(args: JSONObject, reply: PluginReply) {
+        val rawArr = args.optJSONArray("contentUris")
+        val uniqueUris = LinkedHashSet<String>()
+        if (rawArr != null) {
+            for (i in 0 until rawArr.length()) {
+                val u = rawArr.optString(i).trim()
+                if (u.isNotEmpty()) uniqueUris.add(u)
+            }
+        }
+        if (uniqueUris.isEmpty()) {
+            reply.success(
+                JSONObject()
+                    .put("deletedUris", JSONArray())
+                    .put("cancelled", false)
+                    .put("writePermissionRequired", false)
+            )
+            return
+        }
+
+        val ctx = PluginHost.context
+        val safUris = ArrayList<String>()
+        val mediaUris = ArrayList<String>()
+        val otherUris = ArrayList<String>()
+        for (rawUri in uniqueUris) {
+            val uri = Uri.parse(rawUri)
+            when {
+                DocumentsContract.isDocumentUri(ctx, uri) -> safUris.add(rawUri)
+                uri.authority == MediaStore.AUTHORITY -> mediaUris.add(rawUri)
+                else -> otherUris.add(rawUri)
+            }
+        }
+
+        ioPool.execute {
+            val deletedUris = ArrayList<String>()
+            var writePermRequired = false
+
+            for (rawUri in safUris) {
+                try {
+                    if (DocumentsContract.deleteDocument(ctx.contentResolver, Uri.parse(rawUri))) {
+                        deletedUris.add(rawUri)
+                    }
+                } catch (_: SecurityException) {
+                    writePermRequired = true
+                } catch (_: Exception) {
+                }
+            }
+
+            for (rawUri in otherUris) {
+                try {
+                    val rows = ctx.contentResolver.delete(Uri.parse(rawUri), null, null)
+                    if (rows > 0) {
+                        deletedUris.add(rawUri)
+                    }
+                } catch (_: SecurityException) {
+                    writePermRequired = true
+                } catch (_: Exception) {
+                }
+            }
+
+            fun finishReply(cancelled: Boolean) {
+                val arr = JSONArray()
+                for (u in deletedUris) arr.put(u)
+                reply.success(
+                    JSONObject()
+                        .put("deletedUris", arr)
+                        .put("cancelled", cancelled)
+                        .put("writePermissionRequired", writePermRequired)
+                )
+            }
+
+            if (mediaUris.isEmpty()) {
+                finishReply(false)
+                return@execute
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val existing = ArrayList<String>()
+                for (rawUri in mediaUris) {
+                    val exists = runCatching {
+                        ctx.contentResolver.query(
+                            Uri.parse(rawUri),
+                            arrayOf(MediaStore.MediaColumns._ID),
+                            null,
+                            null,
+                            null
+                        )?.use { c -> c.moveToFirst() } ?: false
+                    }.getOrDefault(false)
+                    if (exists) {
+                        existing.add(rawUri)
+                    } else {
+                        deletedUris.add(rawUri)
+                    }
+                }
+                if (existing.isEmpty()) {
+                    finishReply(false)
+                    return@execute
+                }
+                try {
+                    val pi = MediaStore.createDeleteRequest(ctx.contentResolver, existing.map { Uri.parse(it) })
+                    launchIntentSender(pi.intentSender) { resultCode ->
+                        if (resultCode == Activity.RESULT_OK) {
+                            deletedUris.addAll(existing)
+                            finishReply(false)
+                        } else {
+                            finishReply(true)
+                        }
+                    }
+                } catch (e: Exception) {
+                    reply.failure(PluginFailure("DeleteFailed", e.message ?: e.toString()))
+                }
+                return@execute
+            }
+
+            fun processLegacyMedia(idx: Int) {
+                if (idx >= mediaUris.size) {
+                    finishReply(false)
+                    return
+                }
+                val rawUri = mediaUris[idx]
+                val uri = Uri.parse(rawUri)
+                ioPool.execute {
+                    try {
+                        val rows = ctx.contentResolver.delete(uri, null, null)
+                        if (rows > 0) {
+                            deletedUris.add(rawUri)
+                        }
+                        processLegacyMedia(idx + 1)
+                    } catch (e: SecurityException) {
+                        if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q && e is RecoverableSecurityException) {
+                            launchIntentSender(e.userAction.actionIntent.intentSender) { resultCode ->
+                                if (resultCode != Activity.RESULT_OK) {
+                                    finishReply(true)
+                                    return@launchIntentSender
+                                }
+                                ioPool.execute {
+                                    try {
+                                        val rows = ctx.contentResolver.delete(uri, null, null)
+                                        if (rows > 0) {
+                                            deletedUris.add(rawUri)
+                                        }
+                                    } catch (_: Exception) {
+                                    }
+                                    processLegacyMedia(idx + 1)
+                                }
+                            }
+                        } else {
+                            writePermRequired = true
+                            processLegacyMedia(idx + 1)
+                        }
+                    } catch (_: Exception) {
+                        processLegacyMedia(idx + 1)
+                    }
+                }
+            }
+            processLegacyMedia(0)
         }
     }
 

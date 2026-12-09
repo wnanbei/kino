@@ -47,6 +47,7 @@ func TestAllIconsValidAndRenderable(t *testing.T) {
 		{"Headphones", Headphones},
 		{"HeadphonesOff", HeadphonesOff},
 		{"Camera", Camera},
+		{"Similar", Similar},
 	}
 
 	for _, tc := range all {

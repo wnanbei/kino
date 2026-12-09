@@ -127,7 +127,7 @@ type Controller struct {
 	queueIdx       int
 	shuffleHistory []int
 	shufflePos     int
-	shuffleVisited map[int]bool
+	shuffleBag     []int
 	item           library.VideoItem
 	state          BackendState
 	scaleMode      ScaleMode
@@ -191,11 +191,10 @@ func (c *Controller) SetPlaybackMode(ctx context.Context, mode store.EndBehavior
 	}
 
 	c.mu.Lock()
+	prevMode := c.prefs.EndBehavior
 	c.prefs.EndBehavior = mode
-	if mode == store.EndBehaviorShuffle && c.active && len(c.queue) > 0 {
-		c.shuffleHistory = []int{c.queueIdx}
-		c.shufflePos = 0
-		c.shuffleVisited = map[int]bool{c.queueIdx: true}
+	if mode == store.EndBehaviorShuffle && prevMode != store.EndBehaviorShuffle && c.active && len(c.queue) > 0 {
+		c.resetShuffleLocked(c.queueIdx)
 	}
 	prefs := c.prefs
 	c.mu.Unlock()
@@ -245,9 +244,7 @@ func (c *Controller) Open(ctx context.Context, item library.VideoItem, queue []l
 		}
 	}
 	c.queue = append([]library.VideoItem(nil), queue...)
-	c.shuffleHistory = []int{idx}
-	c.shufflePos = 0
-	c.shuffleVisited = map[int]bool{idx: true}
+	c.resetShuffleLocked(idx)
 	c.mu.Unlock()
 
 	return c.openAtIndex(ctx, idx)
@@ -475,42 +472,131 @@ func (c *Controller) hasPrevLocked() bool {
 		return false
 	}
 	if c.prefs.EndBehavior == store.EndBehaviorShuffle {
-		return c.shufflePos > 0 || c.queueIdx > 0
+		return c.shufflePos > 0
 	}
 	return c.queueIdx > 0
+}
+
+func (c *Controller) rng() func(int) int {
+	if c.randIntn != nil {
+		return c.randIntn
+	}
+	return rand.IntN
+}
+
+func (c *Controller) shuffleSliceLocked(items []int) {
+	rng := c.rng()
+	for i := len(items) - 1; i > 0; i-- {
+		j := rng(i + 1)
+		items[i], items[j] = items[j], items[i]
+	}
+}
+
+func (c *Controller) resetShuffleLocked(currentIdx int) {
+	c.shuffleHistory = []int{currentIdx}
+	c.shufflePos = 0
+	if len(c.queue) <= 1 {
+		c.shuffleBag = nil
+		return
+	}
+	bag := make([]int, 0, len(c.queue)-1)
+	for i := range c.queue {
+		if i == currentIdx {
+			continue
+		}
+		bag = append(bag, i)
+	}
+	c.shuffleSliceLocked(bag)
+	c.shuffleBag = bag
+}
+
+func (c *Controller) refillShuffleBagLocked(avoidFirstIdx int) {
+	n := len(c.queue)
+	if n == 0 {
+		c.shuffleBag = nil
+		return
+	}
+	bag := make([]int, n)
+	for i := range n {
+		bag[i] = i
+	}
+	c.shuffleSliceLocked(bag)
+	if n > 1 && avoidFirstIdx >= 0 && bag[0] == avoidFirstIdx {
+		rng := c.rng()
+		swapIdx := 1 + rng(n-1)
+		bag[0], bag[swapIdx] = bag[swapIdx], bag[0]
+	}
+	c.shuffleBag = bag
+}
+
+func (c *Controller) appendShuffleHistoryLocked(idx int) {
+	c.shuffleHistory = append(c.shuffleHistory, idx)
+	limit := max(1024, len(c.queue)*2)
+	if len(c.shuffleHistory) > limit {
+		drop := len(c.shuffleHistory) - limit
+		c.shuffleHistory = append([]int(nil), c.shuffleHistory[drop:]...)
+	}
+	c.shufflePos = len(c.shuffleHistory) - 1
 }
 
 func (c *Controller) pickShuffleNextLocked() int {
 	if len(c.queue) <= 1 {
 		return c.queueIdx
 	}
-	if c.shuffleVisited == nil {
-		c.shuffleVisited = map[int]bool{c.queueIdx: true}
+	if len(c.shuffleBag) == 0 {
+		c.refillShuffleBagLocked(c.queueIdx)
 	}
-	buildCandidates := func() []int {
-		out := make([]int, 0, len(c.queue)-1)
-		for i := range c.queue {
-			if i == c.queueIdx || c.shuffleVisited[i] {
-				continue
-			}
-			out = append(out, i)
-		}
-		return out
-	}
-	candidates := buildCandidates()
-	if len(candidates) == 0 {
-		c.shuffleVisited = map[int]bool{c.queueIdx: true}
-		candidates = buildCandidates()
-	}
-	rng := c.randIntn
-	if rng == nil {
-		rng = rand.IntN
-	}
-	nextIdx := candidates[rng(len(candidates))]
-	c.shuffleVisited[nextIdx] = true
-	c.shuffleHistory = append(c.shuffleHistory, nextIdx)
-	c.shufflePos = len(c.shuffleHistory) - 1
+	nextIdx := c.shuffleBag[0]
+	c.shuffleBag = c.shuffleBag[1:]
+	c.appendShuffleHistoryLocked(nextIdx)
 	return nextIdx
+}
+
+func (c *Controller) remapShuffleAfterDeleteLocked(removedIdx int) {
+	if removedIdx < 0 {
+		return
+	}
+	remappedBag := make([]int, 0, len(c.shuffleBag))
+	for _, idx := range c.shuffleBag {
+		if idx == removedIdx {
+			continue
+		}
+		if idx > removedIdx {
+			idx--
+		}
+		remappedBag = append(remappedBag, idx)
+	}
+	c.shuffleBag = remappedBag
+
+	remappedHistory := make([]int, 0, len(c.shuffleHistory))
+	newPos := 0
+	for i, idx := range c.shuffleHistory {
+		if idx == removedIdx {
+			if i <= c.shufflePos && len(remappedHistory) > 0 {
+				newPos = len(remappedHistory) - 1
+			}
+			continue
+		}
+		if idx > removedIdx {
+			idx--
+		}
+		if len(remappedHistory) > 0 && remappedHistory[len(remappedHistory)-1] == idx {
+			if i == c.shufflePos {
+				newPos = len(remappedHistory) - 1
+			}
+			continue
+		}
+		remappedHistory = append(remappedHistory, idx)
+		if i <= c.shufflePos {
+			newPos = len(remappedHistory) - 1
+		}
+	}
+	c.shuffleHistory = remappedHistory
+	if len(c.shuffleHistory) == 0 {
+		c.shufflePos = 0
+	} else {
+		c.shufflePos = newPos
+	}
 }
 
 // HasNext reports whether there is a subsequent item in the queue.
@@ -568,16 +654,12 @@ func (c *Controller) Prev(ctx context.Context) error {
 	}
 	var targetIdx int
 	if c.prefs.EndBehavior == store.EndBehaviorShuffle {
-		switch {
-		case c.shufflePos > 0:
-			c.shufflePos--
-			targetIdx = c.shuffleHistory[c.shufflePos]
-		case c.queueIdx > 0:
-			targetIdx = c.queueIdx - 1
-		default:
+		if c.shufflePos <= 0 {
 			c.mu.Unlock()
 			return nil
 		}
+		c.shufflePos--
+		targetIdx = c.shuffleHistory[c.shufflePos]
 	} else {
 		if c.queueIdx <= 0 {
 			c.mu.Unlock()
@@ -653,29 +735,41 @@ func (c *Controller) DeleteCurrent(ctx context.Context) (DeleteOutcome, error) {
 		c.queueIdx = 0
 		c.shuffleHistory = nil
 		c.shufflePos = 0
-		c.shuffleVisited = nil
+		c.shuffleBag = nil
 		c.mu.Unlock()
 		_ = c.Stop(ctx)
 		return DeleteOutcome{Deleted: true, QueueEmpty: true}, nil
 	}
 
-	nextIdx := removedIdx
-	if nextIdx < 0 {
-		nextIdx = c.queueIdx
-	}
-	if nextIdx >= len(c.queue) {
-		nextIdx = len(c.queue) - 1
-	}
-	if c.prefs.EndBehavior == store.EndBehaviorShuffle && len(c.queue) > 1 {
-		rng := c.randIntn
-		if rng == nil {
-			rng = rand.IntN
+	var nextIdx int
+	if c.prefs.EndBehavior == store.EndBehaviorShuffle {
+		c.remapShuffleAfterDeleteLocked(removedIdx)
+		if len(c.queue) == 1 {
+			nextIdx = 0
+			c.shuffleBag = nil
+			if len(c.shuffleHistory) == 0 || c.shuffleHistory[len(c.shuffleHistory)-1] != 0 {
+				c.appendShuffleHistoryLocked(0)
+			} else {
+				c.shufflePos = len(c.shuffleHistory) - 1
+			}
+		} else {
+			if len(c.shuffleBag) == 0 {
+				c.refillShuffleBagLocked(-1)
+			}
+			nextIdx = c.shuffleBag[0]
+			c.shuffleBag = c.shuffleBag[1:]
+			c.appendShuffleHistoryLocked(nextIdx)
 		}
-		nextIdx = rng(len(c.queue))
+	} else {
+		nextIdx = removedIdx
+		if nextIdx < 0 {
+			nextIdx = c.queueIdx
+		}
+		if nextIdx >= len(c.queue) {
+			nextIdx = len(c.queue) - 1
+		}
+		c.resetShuffleLocked(nextIdx)
 	}
-	c.shuffleHistory = []int{nextIdx}
-	c.shufflePos = 0
-	c.shuffleVisited = map[int]bool{nextIdx: true}
 	c.mu.Unlock()
 
 	if err := c.openAtIndex(ctx, nextIdx); err != nil {

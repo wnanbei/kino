@@ -14,7 +14,8 @@ import (
 )
 
 type stubProvider struct {
-	albums []androidmedia.PhotoAlbum
+	albums      []androidmedia.PhotoAlbum
+	deletedURIs []string
 }
 
 func (s *stubProvider) PickFolder(context.Context) (androidmedia.PickedFolder, error) {
@@ -37,6 +38,10 @@ func (s *stubProvider) GetThumbnail(context.Context, string, string) (string, er
 }
 func (s *stubProvider) ExtractMetadata(context.Context, string) (androidmedia.VideoMetadata, error) {
 	return androidmedia.VideoMetadata{}, nil
+}
+func (s *stubProvider) DeleteVideos(_ context.Context, uris []string) (androidmedia.BatchDeleteResult, error) {
+	s.deletedURIs = append(s.deletedURIs, uris...)
+	return androidmedia.BatchDeleteResult{DeletedURIs: append([]string(nil), uris...)}, nil
 }
 func (s *stubProvider) MoveTaskToBack(context.Context) error { return nil }
 
@@ -123,6 +128,7 @@ func TestLibraryViewFilterAndRemoveSource(t *testing.T) {
 		{"刷新", 36},
 		{"添加媒体源", 36},
 		{"设置", 36},
+		{"相似视频", 32},
 		{"排序", 32},
 	} {
 		rect, ok := tt.Find(tc.label)
@@ -369,5 +375,128 @@ func TestLibraryViewThemeModesAndSettings(t *testing.T) {
 	}
 	if saved.ThemeMode != store.ThemeDark {
 		t.Fatalf("expected ThemeDark persisted, got %+v", saved)
+	}
+}
+
+func TestLibraryViewSimilarVideosFilterPreviewAndDelete(t *testing.T) {
+	ctx := context.Background()
+	repo := store.NewMemoryStore()
+	prov := &stubProvider{}
+	_ = repo.UpsertSource(ctx, store.Source{
+		ID:          "src-1",
+		Kind:        store.SourceFolder,
+		URIOrBucket: "content://tree/clips",
+		DisplayName: "Clips",
+		Status:      store.SourceOK,
+		AddedAt:     1,
+	})
+	_ = repo.UpsertSource(ctx, store.Source{
+		ID:          "src-2",
+		Kind:        store.SourceAlbum,
+		URIOrBucket: "bucket-2",
+		DisplayName: "Downloads",
+		SortOrder:   1,
+		Status:      store.SourceOK,
+		AddedAt:     2,
+	})
+	const mb = 1024 * 1024
+	_ = repo.SyncSourceVideos(ctx, "src-1", []store.Video{
+		{ID: "v1", SourceID: "src-1", ContentURI: "u1", Title: "orig.mp4", DurationMS: 32500, Width: 1920, Height: 1080, SizeBytes: 24 * mb, ModifiedAt: 1000, CapturedAt: 1700000000000},
+		{ID: "v3", SourceID: "src-1", ContentURI: "u3", Title: "unique.mp4", DurationMS: 85120, Width: 1920, Height: 1080, SizeBytes: 40 * mb, ModifiedAt: 1500, CapturedAt: 1700009000000},
+	}, nil)
+	_ = repo.SyncSourceVideos(ctx, "src-2", []store.Video{
+		{ID: "v2", SourceID: "src-2", ContentURI: "u2", Title: "copy.mp4", DurationMS: 32500, Width: 1920, Height: 1080, SizeBytes: 24 * mb, ModifiedAt: 2000, CapturedAt: 1700000000000},
+	}, nil)
+
+	svc := library.NewService(repo, prov)
+	v := NewView(svc, nil, nil)
+	var opened []string
+	v.OnOpenVideo = func(item library.VideoItem, _ []library.VideoItem) {
+		opened = append(opened, item.ContentURI)
+	}
+
+	snap, err := svc.LoadSnapshot(ctx)
+	if err != nil {
+		t.Fatalf("LoadSnapshot: %v", err)
+	}
+	v.SetSnapshot(snap)
+
+	tt := ui.NewTester(v.View, 412, 860)
+	if err := tt.Click("相似视频"); err != nil {
+		t.Fatalf("Click 相似视频: %v", err)
+	}
+	settleSheet(tt)
+	if !v.similarSheetOpen {
+		t.Fatalf("expected similarSheetOpen=true")
+	}
+
+	texts := tt.Texts()
+	sheetStart := slices.Index(texts, "相似视频筛选")
+	if sheetStart < 0 {
+		t.Fatalf("expected 相似视频筛选 in texts %v", texts)
+	}
+	sheetTexts := texts[sheetStart:]
+	for _, want := range []string{"相似视频筛选", "发现 1 组共 2 个疑似相似视频", "高度疑似", "建议保留", "orig.mp4", "copy.mp4"} {
+		if !slices.Contains(sheetTexts, want) {
+			t.Fatalf("expected %q in similar sheet texts %v", want, sheetTexts)
+		}
+	}
+	if slices.Contains(sheetTexts, "unique.mp4") {
+		t.Fatalf("did not expect unique.mp4 in similar groups: %v", sheetTexts)
+	}
+
+	// Previewing copy.mp4 opens the player on that item.
+	if err := tt.Click("预览 copy.mp4"); err != nil {
+		t.Fatalf("Click 预览 copy.mp4: %v", err)
+	}
+	if len(opened) != 1 || opened[0] != "u2" {
+		t.Fatalf("expected OnOpenVideo with u2, got %v", opened)
+	}
+
+	// Toggling criteria keeps at least one enabled and recomputes cleanly.
+	if err := tt.Click("拍摄时间"); err != nil {
+		t.Fatalf("Click 拍摄时间: %v", err)
+	}
+	tt.Frame()
+	if v.similarOpts.UseCapturedAt {
+		t.Fatalf("expected UseCapturedAt toggled off")
+	}
+	if len(v.similarGroups) != 1 {
+		t.Fatalf("expected duration+size still matching, got %d groups", len(v.similarGroups))
+	}
+
+	// Select duplicate copy.mp4 and delete it through confirmation bar.
+	if err := tt.Click("勾选 copy.mp4"); err != nil {
+		t.Fatalf("Click 勾选 copy.mp4: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("删除已选 (1)"); err != nil {
+		t.Fatalf("Click 删除已选 (1): %v", err)
+	}
+	tt.Frame()
+	if !v.similarConfirmOpen {
+		t.Fatalf("expected similarConfirmOpen=true")
+	}
+	if err := tt.Click("确认删除"); err != nil {
+		t.Fatalf("Click 确认删除: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if len(prov.deletedURIs) == 1 && !v.similarDeleting {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(prov.deletedURIs) != 1 || prov.deletedURIs[0] != "u2" {
+		t.Fatalf("expected u2 deleted via provider, got %v", prov.deletedURIs)
+	}
+	remaining, _ := repo.ListVideos(ctx, "")
+	if len(remaining) != 2 {
+		t.Fatalf("expected 2 videos remaining in repo, got %d", len(remaining))
+	}
+	if len(v.similarGroups) != 0 {
+		t.Fatalf("expected 0 similar groups after deleting duplicate, got %d", len(v.similarGroups))
 	}
 }

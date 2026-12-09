@@ -23,6 +23,9 @@ type fakeProvider struct {
 	albumErrors     map[string]error
 	thumbs          map[string]string
 	metas           map[string]androidmedia.VideoMetadata
+	deletedURIs     []string
+	deleteBatchRes  *androidmedia.BatchDeleteResult
+	deleteBatchErr  error
 	movedTaskToBack bool
 }
 
@@ -70,6 +73,18 @@ func (f *fakeProvider) GetThumbnail(_ context.Context, contentURI, _ string) (st
 
 func (f *fakeProvider) ExtractMetadata(_ context.Context, contentURI string) (androidmedia.VideoMetadata, error) {
 	return f.metas[contentURI], nil
+}
+
+func (f *fakeProvider) DeleteVideos(_ context.Context, contentURIs []string) (androidmedia.BatchDeleteResult, error) {
+	if f.deleteBatchErr != nil {
+		return androidmedia.BatchDeleteResult{}, f.deleteBatchErr
+	}
+	if f.deleteBatchRes != nil {
+		f.deletedURIs = append(f.deletedURIs, f.deleteBatchRes.DeletedURIs...)
+		return *f.deleteBatchRes, nil
+	}
+	f.deletedURIs = append(f.deletedURIs, contentURIs...)
+	return androidmedia.BatchDeleteResult{DeletedURIs: append([]string(nil), contentURIs...)}, nil
 }
 
 func (f *fakeProvider) MoveTaskToBack(context.Context) error {

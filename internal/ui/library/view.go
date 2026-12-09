@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/mobile"
@@ -60,6 +61,19 @@ type View struct {
 	sortSheetOpen bool
 	settingsOpen  bool
 
+	similarSheetOpen   bool
+	similarOpts        library.SimilarOptions
+	similarGroups      []library.SimilarGroup
+	similarSelected    map[string]bool
+	similarConfirmOpen bool
+	similarDeleting    bool
+	similarScanning    bool
+	similarScanDone    int
+	similarScanTotal   int
+	similarScanCancel  context.CancelFunc
+	similarFeedback    string
+	similarProbed      map[string]bool
+
 	pendingMu sync.Mutex
 	pending   []func()
 }
@@ -67,12 +81,15 @@ type View struct {
 // NewView constructs a Library View bound to svc and an optional ThumbManager.
 func NewView(svc *library.Service, thumbs *ThumbManager, dispatch DispatchFunc) *View {
 	v := &View{
-		svc:           svc,
-		thumbs:        thumbs,
-		playback:      make(map[string]store.PlaybackState),
-		prefs:         store.DefaultPreferences(),
-		filteredDirty: true,
-		albumSelected: make(map[string]bool),
+		svc:             svc,
+		thumbs:          thumbs,
+		playback:        make(map[string]store.PlaybackState),
+		prefs:           store.DefaultPreferences(),
+		filteredDirty:   true,
+		albumSelected:   make(map[string]bool),
+		similarOpts:     library.DefaultSimilarOptions(),
+		similarSelected: make(map[string]bool),
+		similarProbed:   make(map[string]bool),
 	}
 	if dispatch != nil {
 		v.dispatch = dispatch
@@ -100,6 +117,18 @@ func (v *View) SetSnapshot(snap library.Snapshot) {
 		v.selectedSource = ""
 	}
 	v.filteredDirty = true
+	if v.similarSheetOpen {
+		present := make(map[string]bool, len(v.videos))
+		for _, vid := range v.videos {
+			present[vid.ContentURI] = true
+		}
+		for uri := range v.similarSelected {
+			if !present[uri] {
+				delete(v.similarSelected, uri)
+			}
+		}
+		v.recomputeSimilarGroups()
+	}
 	if v.OnSnapshot != nil {
 		v.OnSnapshot(snap)
 	}
@@ -135,6 +164,9 @@ func (v *View) ApplyThumbResult(uri, thumbPath string, meta androidmedia.VideoMe
 	}
 	if updated {
 		v.filteredDirty = true
+		if v.similarSheetOpen {
+			v.recomputeSimilarGroups()
+		}
 	}
 }
 
@@ -207,6 +239,14 @@ func (v *View) RefreshAsync() {
 
 // HandleBack closes any open sheet or notifies OnRootBack when at library root.
 func (v *View) HandleBack() bool {
+	if v.similarConfirmOpen {
+		v.similarConfirmOpen = false
+		return true
+	}
+	if v.similarSheetOpen {
+		v.closeSimilarSheet()
+		return true
+	}
 	if v.albumSheetOpen {
 		v.albumSheetOpen = false
 		return true
@@ -272,6 +312,7 @@ func (v *View) View(c *ui.Context) {
 	v.renderAlbumPickerSheet(c, p)
 	v.renderSortSheet(c, p)
 	v.renderSettingsSheet(c, p)
+	v.renderSimilarSheet(c, p)
 }
 
 func libraryIconButton(c *ui.Context, icon *ui.SVG, size, iconSize float32, bg, border, fg ui.Color, label string) ui.Element {
@@ -359,6 +400,10 @@ func (v *View) renderSourcePills(c *ui.Context, p theme.Palette) {
 				}
 			})
 		})
+
+		if libraryIconButton(c, icons.Similar, 32, 17, p.BgSurface, p.Border, p.TextPrimary, "相似视频").Clicked() {
+			v.openSimilarSheet()
+		}
 
 		if libraryIconButton(c, sortIcon, 32, 17, p.BgSurface, p.Border, p.TextPrimary, "排序").Clicked() {
 			v.sortSheetOpen = true
@@ -931,4 +976,494 @@ func (v *View) findSource(id string) *store.Source {
 		}
 	}
 	return nil
+}
+
+func (v *View) videosInCurrentScope() []store.Video {
+	if v.selectedSource == "" {
+		return append([]store.Video(nil), v.videos...)
+	}
+	out := make([]store.Video, 0)
+	for _, vid := range v.videos {
+		if vid.SourceID == v.selectedSource {
+			out = append(out, vid)
+		}
+	}
+	return out
+}
+
+func (v *View) sourceName(sourceID string) string {
+	if s := v.findSource(sourceID); s != nil && s.DisplayName != "" {
+		return s.DisplayName
+	}
+	return "本地视频"
+}
+
+func (v *View) recomputeSimilarGroups() {
+	v.similarGroups = library.FindSimilarVideos(v.videosInCurrentScope(), v.similarOpts)
+}
+
+func (v *View) openSimilarSheet() {
+	if v.similarScanCancel != nil {
+		v.similarScanCancel()
+		v.similarScanCancel = nil
+	}
+	v.similarSheetOpen = true
+	v.similarConfirmOpen = false
+	v.similarFeedback = ""
+	if v.similarSelected == nil {
+		v.similarSelected = make(map[string]bool)
+	}
+	clear(v.similarSelected)
+	v.recomputeSimilarGroups()
+
+	scopeVideos := v.videosInCurrentScope()
+	skip := make(map[string]bool, len(v.similarProbed))
+	for k, val := range v.similarProbed {
+		if val {
+			skip[k] = true
+		}
+	}
+	needCount := 0
+	for _, vid := range scopeVideos {
+		if !skip[vid.ContentURI] && (vid.DurationMS == 0 || vid.CapturedAt == 0) {
+			needCount++
+		}
+	}
+	if needCount == 0 {
+		v.similarScanning = false
+		return
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	v.similarScanCancel = cancel
+	v.similarScanning = true
+	v.similarScanDone = 0
+	v.similarScanTotal = needCount
+
+	go func() {
+		probed, updated := v.svc.BackfillMetadata(ctx, scopeVideos, skip, func(done, total int) {
+			v.dispatch(func() {
+				v.similarScanDone = done
+				v.similarScanTotal = total
+			})
+		})
+		var snap library.Snapshot
+		var loadErr error
+		if updated > 0 && ctx.Err() == nil {
+			snap, loadErr = v.svc.LoadSnapshot(context.Background())
+		}
+		v.dispatch(func() {
+			for _, uri := range probed {
+				v.similarProbed[uri] = true
+			}
+			v.similarScanning = false
+			if v.similarScanCancel != nil {
+				v.similarScanCancel = nil
+			}
+			if updated > 0 && loadErr == nil {
+				v.SetSnapshot(snap)
+			} else if v.similarSheetOpen {
+				v.recomputeSimilarGroups()
+			}
+		})
+	}()
+}
+
+func (v *View) closeSimilarSheet() {
+	v.similarSheetOpen = false
+	v.similarConfirmOpen = false
+	if v.similarScanCancel != nil {
+		v.similarScanCancel()
+		v.similarScanCancel = nil
+	}
+	v.similarScanning = false
+}
+
+func (v *View) similarSelectionStats() (count int, totalBytes int64) {
+	if len(v.similarSelected) == 0 {
+		return 0, 0
+	}
+	byURI := make(map[string]store.Video, len(v.videos))
+	for _, vid := range v.videos {
+		byURI[vid.ContentURI] = vid
+	}
+	for uri, sel := range v.similarSelected {
+		if !sel {
+			continue
+		}
+		if vid, ok := byURI[uri]; ok {
+			count++
+			if vid.SizeBytes > 0 {
+				totalBytes += vid.SizeBytes
+			}
+		}
+	}
+	return count, totalBytes
+}
+
+func (v *View) selectAllSimilarDuplicates() {
+	clear(v.similarSelected)
+	for _, g := range v.similarGroups {
+		if len(g.Videos) <= 1 {
+			continue
+		}
+		for _, vid := range g.Videos[1:] {
+			v.similarSelected[vid.ContentURI] = true
+		}
+	}
+}
+
+func (v *View) deleteSelectedSimilarAsync() {
+	byURI := make(map[string]store.Video, len(v.videos))
+	for _, vid := range v.videos {
+		byURI[vid.ContentURI] = vid
+	}
+	var selected []store.Video
+	for uri, sel := range v.similarSelected {
+		if !sel {
+			continue
+		}
+		if vid, ok := byURI[uri]; ok {
+			selected = append(selected, vid)
+		}
+	}
+	if len(selected) == 0 {
+		v.similarConfirmOpen = false
+		return
+	}
+
+	v.similarDeleting = true
+	go func() {
+		ctx := context.Background()
+		res, err := v.svc.DeleteVideos(ctx, selected)
+		snap, loadErr := v.svc.LoadSnapshot(ctx)
+
+		var freed int64
+		deletedSet := make(map[string]bool, len(res.DeletedURIs))
+		for _, uri := range res.DeletedURIs {
+			deletedSet[uri] = true
+			if vid, ok := byURI[uri]; ok && vid.SizeBytes > 0 {
+				freed += vid.SizeBytes
+			}
+		}
+
+		v.dispatch(func() {
+			v.similarDeleting = false
+			v.similarConfirmOpen = false
+			for uri := range deletedSet {
+				delete(v.similarSelected, uri)
+			}
+			if loadErr == nil {
+				v.SetSnapshot(snap)
+			} else if v.similarSheetOpen {
+				v.recomputeSimilarGroups()
+			}
+			switch {
+			case err != nil:
+				v.similarFeedback = "删除失败，请检查文件权限"
+			case len(res.DeletedURIs) > 0 && res.FailedCount > 0:
+				v.similarFeedback = fmt.Sprintf("已删除 %d 个视频（释放 %s），另有 %d 个未能删除", len(res.DeletedURIs), library.FormatSize(freed), res.FailedCount)
+			case len(res.DeletedURIs) > 0:
+				v.similarFeedback = fmt.Sprintf("已删除 %d 个视频，释放 %s", len(res.DeletedURIs), library.FormatSize(freed))
+			case res.Cancelled:
+				v.similarFeedback = "已取消删除"
+			case res.WritePermissionRequired:
+				v.similarFeedback = "缺少文件夹写入权限，请在设置中重新授权该文件夹"
+			default:
+				v.similarFeedback = "未删除任何视频"
+			}
+		})
+	}()
+}
+
+func (v *View) renderSimilarSheet(c *ui.Context, p theme.Palette) {
+	if !v.similarSheetOpen && v.similarScanCancel != nil {
+		v.similarScanCancel()
+		v.similarScanCancel = nil
+		v.similarScanning = false
+	}
+
+	sheet.Show(c, &v.similarSheetOpen, sheet.Options{
+		HeightFraction: 0.88,
+		Background:     p.BgSurface,
+		Border:         p.Border,
+		Grabber:        p.TextMuted.Alpha(0.35),
+		Label:          "相似视频筛选",
+	}, func() {
+		scopeVideos := v.videosInCurrentScope()
+		scopeLabel := fmt.Sprintf("全部来源 · %d 个视频", len(scopeVideos))
+		if v.selectedSource != "" {
+			scopeLabel = fmt.Sprintf("%s · %d 个视频", v.sourceName(v.selectedSource), len(scopeVideos))
+		}
+
+		ui.Column(c).Fill().Padding(8, 16, 16, 16).Gap(10).Children(func() {
+			// Header
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+				ui.Column(c).Grow(1).Gap(2).Children(func() {
+					ui.Text(c, "相似视频筛选").FontSize(17).Bold().TextColor(p.TextPrimary)
+					ui.Text(c, scopeLabel).FontSize(12).TextColor(p.TextMuted)
+				})
+				if libraryIconButton(c, icons.Close, 32, 16, p.BgElevated, p.Border, p.TextMuted, "关闭相似视频").Clicked() {
+					v.closeSimilarSheet()
+				}
+			})
+
+			// Filter criteria chips
+			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+				v.renderSimilarCriterionChip(c, "拍摄时间", &v.similarOpts.UseCapturedAt, p)
+				v.renderSimilarCriterionChip(c, "视频时长", &v.similarOpts.UseDuration, p)
+				v.renderSimilarCriterionChip(c, "文件大小", &v.similarOpts.UseSize, p)
+			})
+
+			if v.similarScanning {
+				ui.Text(c, fmt.Sprintf("正在补全视频元数据 (%d/%d)...", v.similarScanDone, v.similarScanTotal)).
+					FontSize(12).TextColor(p.TextMuted)
+			}
+
+			if v.similarFeedback != "" {
+				ui.Row(c).FillWidth().Padding(8, 12).Radius(10).Background(p.BgElevated).Border(1, p.Border).
+					AlignItems(ui.Center).Gap(8).Children(func() {
+					ui.Text(c, v.similarFeedback).FontSize(12).TextColor(p.TextPrimary).Grow(1)
+					if libraryIconButton(c.Key(uiKey{"sim-fb-close", 0}), icons.Close, 24, 13, p.BgSurface, p.Border, p.TextMuted, "关闭提示").Clicked() {
+						v.similarFeedback = ""
+					}
+				})
+			}
+
+			if len(v.similarGroups) == 0 {
+				ui.Column(c).FillWidth().Grow(1).Center().Padding(24).Gap(10).Children(func() {
+					ui.Column(c).Size(52, 52).Radius(26).Background(p.BgElevated).Border(1, p.Border).Center().Children(func() {
+						ui.Icon(c, icons.Similar).Size(22, 22).TextColor(p.TextMuted)
+					})
+					ui.Text(c, "未发现相似视频").FontSize(15).FontWeight(600).TextColor(p.TextPrimary)
+					ui.Text(c, "当前筛选条件下未检测到重复或高度相似的视频，可尝试调整上方筛选条件。").
+						FontSize(12).TextColor(p.TextMuted).TextAlign(ui.Center)
+				})
+				return
+			}
+
+			totalGroupVideos := 0
+			for _, g := range v.similarGroups {
+				totalGroupVideos += len(g.Videos)
+			}
+			selCount, selBytes := v.similarSelectionStats()
+
+			// Summary + quick select duplicates
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+				ui.Text(c, fmt.Sprintf("发现 %d 组共 %d 个疑似相似视频", len(v.similarGroups), totalGroupVideos)).
+					FontSize(12).TextColor(p.TextMuted).Grow(1)
+				quickLabel := "勾选重复项"
+				if selCount > 0 {
+					quickLabel = "取消全选"
+				}
+				if ui.Button(c.Key(uiKey{"sim-quick", selCount > 0}), quickLabel).Height(28).PaddingX(10).Radius(14).
+					Background(p.BgElevated).Border(1, p.Border).TextColor(p.TextPrimary).FontSize(12).Clicked() {
+					v.similarConfirmOpen = false
+					if selCount > 0 {
+						clear(v.similarSelected)
+					} else {
+						v.selectAllSimilarDuplicates()
+					}
+				}
+			})
+
+			// Scrollable groups list
+			ui.Scroll(c).FillWidth().Grow(1).Children(func() {
+				ui.Column(c).FillWidth().Gap(10).Children(func() {
+					for _, group := range v.similarGroups {
+						v.renderSimilarGroupCard(c, group, p)
+					}
+				})
+			})
+
+			// Sticky bottom action bar
+			if v.similarConfirmOpen {
+				ui.Column(c).FillWidth().Padding(12).Radius(12).Background(p.BgElevated).Border(1, p.Danger).Gap(10).Children(func() {
+					ui.Text(c, fmt.Sprintf("确认永久删除已选的 %d 个视频（约 %s）？此操作不可撤销。", selCount, library.FormatSize(selBytes))).
+						FontSize(13).FontWeight(500).TextColor(p.TextPrimary)
+					ui.Row(c).FillWidth().Gap(8).Children(func() {
+						if ui.Button(c.Key(uiKey{"sim-cancel", 0}), "取消").Grow(1).Height(38).Radius(19).
+							Background(p.BgSurface).Border(1, p.Border).TextColor(p.TextPrimary).FontSize(13).
+							Disabled(v.similarDeleting).Clicked() && !v.similarDeleting {
+							v.similarConfirmOpen = false
+						}
+						delLabel := "确认删除"
+						if v.similarDeleting {
+							delLabel = "正在删除..."
+						}
+						if ui.Button(c.Key(uiKey{"sim-confirm", 0}), delLabel).Grow(1).Height(38).Radius(19).
+							Background(p.Danger).TextColor(ui.Hex("#FFFFFF")).FontSize(13).FontWeight(600).
+							Disabled(v.similarDeleting).Clicked() && !v.similarDeleting {
+							v.deleteSelectedSimilarAsync()
+						}
+					})
+				})
+			} else {
+				summary := "请勾选要删除的视频"
+				if selCount > 0 {
+					summary = fmt.Sprintf("已选 %d 个 · 可释放 %s", selCount, library.FormatSize(selBytes))
+				}
+				ui.Row(c).FillWidth().PaddingTop(4).AlignItems(ui.Center).Gap(10).Children(func() {
+					ui.Text(c, summary).FontSize(13).TextColor(p.TextMuted).Grow(1)
+					btnBg := p.BgElevated
+					btnFg := p.TextMuted
+					if selCount > 0 {
+						btnBg = p.Danger
+						btnFg = ui.Hex("#FFFFFF")
+					}
+					if ui.Button(c.Key(uiKey{"sim-del-btn", selCount}), fmt.Sprintf("删除已选 (%d)", selCount)).
+						Height(40).PaddingX(16).Radius(20).
+						Background(btnBg).TextColor(btnFg).FontSize(13).FontWeight(600).
+						Disabled(selCount == 0 || v.similarDeleting).Clicked() && selCount > 0 && !v.similarDeleting {
+						v.similarConfirmOpen = true
+					}
+				})
+			}
+		})
+	})
+}
+
+func (v *View) renderSimilarCriterionChip(c *ui.Context, label string, field *bool, p theme.Palette) {
+	active := *field
+	bg := p.BgElevated
+	fg := p.TextMuted
+	if active {
+		bg = p.Accent
+		fg = p.AccentText
+	}
+	btn := ui.Button(c.Key(uiKey{"sim-opt", label}), label).Height(30).PaddingX(12).Radius(15).
+		Background(bg).TextColor(fg).FontSize(12)
+	if active {
+		btn.FontWeight(600)
+	} else {
+		btn.Border(1, p.Border)
+	}
+	if btn.Clicked() {
+		next := !active
+		if !next {
+			enabledCount := 0
+			if v.similarOpts.UseCapturedAt {
+				enabledCount++
+			}
+			if v.similarOpts.UseDuration {
+				enabledCount++
+			}
+			if v.similarOpts.UseSize {
+				enabledCount++
+			}
+			if enabledCount <= 1 {
+				v.similarFeedback = "至少保留一项筛选条件"
+				return
+			}
+		}
+		*field = next
+		v.similarConfirmOpen = false
+		v.similarFeedback = ""
+		v.recomputeSimilarGroups()
+	}
+}
+
+func (v *View) renderSimilarGroupCard(c *ui.Context, group library.SimilarGroup, p theme.Palette) {
+	confLabel := "可能相似"
+	confBg := p.BgSurface
+	confFg := p.Warning
+	if group.Confidence == library.MatchHigh {
+		confLabel = "高度疑似"
+		confBg = p.Accent
+		confFg = p.AccentText
+	}
+
+	ui.Column(c.Key(uiKey{"simgroup", group.ID})).FillWidth().Padding(10).Radius(14).
+		Background(p.BgElevated).Border(1, p.Border).Gap(8).Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+			ui.Text(c, confLabel).FontSize(11).FontWeight(600).Padding(2, 7).Radius(6).
+				Background(confBg).TextColor(confFg)
+			ui.Text(c, group.Reason).FontSize(12).TextColor(p.TextPrimary).MaxLines(1).Ellipsis("...").Grow(1)
+			ui.Text(c, fmt.Sprintf("%d 个", len(group.Videos))).FontSize(11).TextColor(p.TextMuted)
+		})
+
+		groupItems := make([]library.VideoItem, len(group.Videos))
+		for i, gv := range group.Videos {
+			groupItems[i] = library.VideoItem{Video: gv}
+		}
+
+		for idx, vid := range group.Videos {
+			checked := v.similarSelected[vid.ContentURI]
+			uri := vid.ContentURI
+			title := vid.Title
+
+			ui.Row(c.Key(uiKey{"simitem", uri})).FillWidth().Padding(6).Radius(10).
+				Background(p.BgSurface).Border(1, p.Border).AlignItems(ui.Center).Gap(8).Children(func() {
+				// Selection checkbox
+				chkBg := p.BgElevated
+				chkBorder := p.Border
+				if checked {
+					chkBg = p.Danger
+					chkBorder = p.Danger
+				}
+				chk := ui.ButtonBase(c.Key(uiKey{"sim-chk", uri})).Size(26, 26).Radius(7).
+					Background(chkBg).Border(1, chkBorder).Label(fmt.Sprintf("勾选 %s", title))
+				chk.Children(func() {
+					if checked {
+						ui.Icon(c, icons.Check).Size(15, 15).TextColor(ui.Hex("#FFFFFF"))
+					}
+				})
+				if chk.Clicked() {
+					v.similarSelected[uri] = !checked
+					v.similarConfirmOpen = false
+				}
+
+				// Thumbnail preview button
+				thumbBtn := ui.ButtonBase(c.Key(uiKey{"sim-play", uri})).Size(72, 46).Radius(8).Clip().
+					Background(p.BgElevated).Border(1, p.Border).Label(fmt.Sprintf("预览 %s", title))
+				thumbBtn.Children(func() {
+					var bmp *ui.Bitmap
+					if v.thumbs != nil {
+						bmp = v.thumbs.Get(uri, vid.ThumbPath, false)
+					}
+					if bmp != nil {
+						ui.Image(c, bmp).Fill().Fit(ui.Cover)
+					} else {
+						ui.Column(c).Fill().Center().Children(func() {
+							ui.Icon(c, icons.Play).Size(16, 16).TextColor(p.TextMuted)
+						})
+					}
+					if dur := library.FormatDuration(vid.DurationMS); dur != "" {
+						ui.Text(c, dur).Absolute().Right(3).Bottom(3).FontSize(10).FontWeight(600).
+							Padding(1, 4).Radius(4).Background(p.Scrim).TextColor(p.OnScrim)
+					}
+				})
+				if thumbBtn.Clicked() && v.OnOpenVideo != nil {
+					v.OnOpenVideo(groupItems[idx], groupItems)
+				}
+
+				// Metadata
+				ui.Column(c).Grow(1).Basis(0).MinWidth(0).Gap(2).Children(func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(4).Children(func() {
+						ui.Text(c, title).FontSize(13).FontWeight(500).TextColor(p.TextPrimary).
+							MaxLines(1).Ellipsis("...").Grow(1)
+						if idx == 0 {
+							ui.Text(c, "建议保留").FontSize(10).FontWeight(600).Padding(1, 5).Radius(4).
+								Background(p.BgElevated).TextColor(p.Accent)
+						}
+					})
+
+					metaLine := library.FormatSize(vid.SizeBytes)
+					if dur := library.FormatDuration(vid.DurationMS); dur != "" {
+						metaLine = dur + " · " + metaLine
+					}
+					if vid.Width > 0 && vid.Height > 0 {
+						metaLine += fmt.Sprintf(" · %dx%d", vid.Width, vid.Height)
+					}
+					ui.Text(c, metaLine).FontSize(11).TextColor(p.TextMuted).MaxLines(1).Ellipsis("...")
+
+					capStr := "无拍摄时间"
+					if vid.CapturedAt > 0 {
+						capStr = time.UnixMilli(vid.CapturedAt).Format("2006-01-02 15:04:05")
+					}
+					ui.Text(c, v.sourceName(vid.SourceID)+" · "+capStr).FontSize(11).TextColor(p.TextMuted).MaxLines(1).Ellipsis("...")
+				})
+			})
+		}
+	})
 }

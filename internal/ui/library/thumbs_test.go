@@ -55,6 +55,9 @@ func (p *thumbStubProvider) ExtractMetadata(_ context.Context, uri string) (andr
 	}
 	return androidmedia.VideoMetadata{}, nil
 }
+func (p *thumbStubProvider) DeleteVideos(_ context.Context, uris []string) (androidmedia.BatchDeleteResult, error) {
+	return androidmedia.BatchDeleteResult{DeletedURIs: append([]string(nil), uris...)}, nil
+}
 func (p *thumbStubProvider) MoveTaskToBack(context.Context) error { return nil }
 
 func writeTestJPEG(t *testing.T, dir, name string) string {

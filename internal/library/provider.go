@@ -16,6 +16,7 @@ type Provider interface {
 	ListAlbumVideos(ctx context.Context, bucketID string) ([]androidmedia.ScannedVideo, error)
 	GetThumbnail(ctx context.Context, contentURI, cacheKey string) (string, error)
 	ExtractMetadata(ctx context.Context, contentURI string) (androidmedia.VideoMetadata, error)
+	DeleteVideos(ctx context.Context, contentURIs []string) (androidmedia.BatchDeleteResult, error)
 	MoveTaskToBack(ctx context.Context) error
 }
 
@@ -52,6 +53,10 @@ func (androidProvider) GetThumbnail(ctx context.Context, contentURI, cacheKey st
 
 func (androidProvider) ExtractMetadata(ctx context.Context, contentURI string) (androidmedia.VideoMetadata, error) {
 	return androidmedia.ExtractMetadata(ctx, contentURI)
+}
+
+func (androidProvider) DeleteVideos(ctx context.Context, contentURIs []string) (androidmedia.BatchDeleteResult, error) {
+	return androidmedia.DeleteVideos(ctx, contentURIs)
 }
 
 func (androidProvider) MoveTaskToBack(ctx context.Context) error {

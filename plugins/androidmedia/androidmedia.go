@@ -175,6 +175,22 @@ func DeleteVideo(ctx context.Context, contentURI string) (bool, error) {
 	return out.Deleted, mapError(err)
 }
 
+// BatchDeleteResult reports the per-URI outcome of DeleteVideos.
+type BatchDeleteResult struct {
+	DeletedURIs             []string `json:"deletedUris"`
+	Cancelled               bool     `json:"cancelled"`
+	WritePermissionRequired bool     `json:"writePermissionRequired"`
+}
+
+// DeleteVideos permanently deletes a batch of video files identified by contentURIs.
+func DeleteVideos(ctx context.Context, contentURIs []string) (BatchDeleteResult, error) {
+	var out BatchDeleteResult
+	err := mygo.Native(pluginID).Call(ctx, "deleteVideos", map[string]any{
+		"contentUris": contentURIs,
+	}, &out)
+	return out, mapError(err)
+}
+
 func mapError(err error) error {
 	if err == nil {
 		return nil

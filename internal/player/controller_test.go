@@ -3,6 +3,8 @@ package player
 import (
 	"context"
 	"errors"
+	"fmt"
+	"math/rand/v2"
 	"testing"
 	"time"
 
@@ -218,29 +220,40 @@ func TestControllerPlaybackModesAndShuffle(t *testing.T) {
 	if !ctrl.HasNext() {
 		t.Fatalf("expected HasNext=true on last item when shuffle active with >1 item")
 	}
+	if ctrl.HasPrev() {
+		t.Fatalf("expected HasPrev=false at initial shufflePos=0 even when starting on last item")
+	}
 
-	// Cycle through unvisited candidates from index 2 (u3) -> u1 -> u2 -> (cycle reset) -> u1.
+	// Fisher-Yates with rng=0 shifts remaining [0, 1] -> [1, 0], so order from u3 is u2 -> u1.
+	// Next round refills all 3 [0, 1, 2] -> [1, 2, 0] (u2 first).
+	ctrl.HandleBackendState(ctx, BackendState{Ready: true, Playing: false, Ended: true, PositionMS: 30000, DurationMS: 30000})
+	if got := be.opened[len(be.opened)-1].ContentURI; got != "u2" {
+		t.Fatalf("first shuffle step: got %s, want u2", got)
+	}
 	ctrl.HandleBackendState(ctx, BackendState{Ready: true, Playing: false, Ended: true, PositionMS: 30000, DurationMS: 30000})
 	if got := be.opened[len(be.opened)-1].ContentURI; got != "u1" {
-		t.Fatalf("first shuffle step: got %s, want u1", got)
+		t.Fatalf("second shuffle step: got %s, want u1", got)
 	}
 	ctrl.HandleBackendState(ctx, BackendState{Ready: true, Playing: false, Ended: true, PositionMS: 30000, DurationMS: 30000})
 	if got := be.opened[len(be.opened)-1].ContentURI; got != "u2" {
-		t.Fatalf("second shuffle step: got %s, want u2", got)
-	}
-	ctrl.HandleBackendState(ctx, BackendState{Ready: true, Playing: false, Ended: true, PositionMS: 30000, DurationMS: 30000})
-	if got := be.opened[len(be.opened)-1].ContentURI; got != "u1" {
-		t.Fatalf("after full cycle shuffle should skip current u2 and pick u1, got %s", got)
+		t.Fatalf("after full cycle shuffle should start new full cycle avoiding u1, got %s", got)
 	}
 
-	// Prev walks back through shuffle history: u1 -> u2 -> u1.
-	_ = ctrl.Prev(ctx)
-	if got := ctrl.Snapshot().Item.ContentURI; got != "u2" {
-		t.Fatalf("shuffle prev 1: got %s, want u2", got)
-	}
+	// Prev walks back through shuffle history: u2 -> u1 -> u2 -> u3, then stops at start.
 	_ = ctrl.Prev(ctx)
 	if got := ctrl.Snapshot().Item.ContentURI; got != "u1" {
-		t.Fatalf("shuffle prev 2: got %s, want u1", got)
+		t.Fatalf("shuffle prev 1: got %s, want u1", got)
+	}
+	_ = ctrl.Prev(ctx)
+	if got := ctrl.Snapshot().Item.ContentURI; got != "u2" {
+		t.Fatalf("shuffle prev 2: got %s, want u2", got)
+	}
+	_ = ctrl.Prev(ctx)
+	if got := ctrl.Snapshot().Item.ContentURI; got != "u3" {
+		t.Fatalf("shuffle prev 3: got %s, want u3", got)
+	}
+	if ctrl.HasPrev() {
+		t.Fatalf("expected HasPrev=false at start of shuffle history")
 	}
 
 	// EndBehaviorLoop seeks to 0 and replays without opening a new item.
@@ -350,5 +363,153 @@ func TestControllerDeleteCurrent(t *testing.T) {
 	vids, _ = repo.ListVideos(ctx, "")
 	if len(vids) != 0 {
 		t.Fatalf("expected 0 videos remaining, got %+v", vids)
+	}
+}
+
+func TestControllerShuffleFullCycleNoRepeatAndUniformity(t *testing.T) {
+	ctx := context.Background()
+	repo := store.NewMemoryStore()
+	be := &fakeBackend{}
+	ctrl := NewController(repo, be, nil)
+	seeded := rand.New(rand.NewPCG(42, 99))
+	ctrl.randIntn = seeded.IntN
+
+	const n = 10
+	queue := make([]library.VideoItem, n)
+	for i := range n {
+		queue[i] = library.VideoItem{Video: store.Video{
+			ContentURI: fmt.Sprintf("u%d", i),
+			Title:      fmt.Sprintf("v%d.mp4", i),
+			DurationMS: 30000,
+		}}
+	}
+
+	_ = ctrl.Open(ctx, queue[0], queue)
+	if err := ctrl.SetPlaybackMode(ctx, store.EndBehaviorShuffle); err != nil {
+		t.Fatalf("SetPlaybackMode: %v", err)
+	}
+
+	prevURI := ctrl.Snapshot().Item.ContentURI
+	for round := range 50 {
+		seen := map[string]bool{prevURI: true}
+		if round > 0 {
+			// For subsequent rounds, the round starts at the first Next() after previous round.
+			seen = make(map[string]bool)
+			_ = ctrl.Next(ctx)
+			cur := ctrl.Snapshot().Item.ContentURI
+			if cur == prevURI {
+				t.Fatalf("round %d repeated boundary item %s", round, cur)
+			}
+			seen[cur] = true
+			prevURI = cur
+		}
+		for len(seen) < n {
+			_ = ctrl.Next(ctx)
+			cur := ctrl.Snapshot().Item.ContentURI
+			if seen[cur] {
+				t.Fatalf("round %d repeated %s before full cycle completed (seen=%d)", round, cur, len(seen))
+			}
+			seen[cur] = true
+			prevURI = cur
+		}
+	}
+
+	// Uniformity check over 2000 rounds on a 5-item queue.
+	const m = 5
+	q5 := queue[:m]
+	posCounts := make([][]int, m)
+	for i := range m {
+		posCounts[i] = make([]int, m)
+	}
+	ctrl2 := NewController(store.NewMemoryStore(), &fakeBackend{}, nil)
+	rng2 := rand.New(rand.NewPCG(123, 456))
+	ctrl2.randIntn = rng2.IntN
+	_ = ctrl2.Open(ctx, q5[0], q5)
+	_ = ctrl2.SetPlaybackMode(ctx, store.EndBehaviorShuffle)
+
+	// Drain initial partial round so we measure full refills cleanly.
+	for range m - 1 {
+		_ = ctrl2.Next(ctx)
+	}
+	for range 2000 {
+		for pos := range m {
+			_ = ctrl2.Next(ctx)
+			uri := ctrl2.Snapshot().Item.ContentURI
+			var idx int
+			_, _ = fmt.Sscanf(uri, "u%d", &idx)
+			posCounts[pos][idx]++
+		}
+	}
+	for pos := range m {
+		for idx := range m {
+			cnt := posCounts[pos][idx]
+			if cnt < 310 || cnt > 490 {
+				t.Fatalf("position %d item %d count %d outside expected uniform range [310, 490]", pos, idx, cnt)
+			}
+		}
+	}
+}
+
+func TestControllerShuffleDeletePreservesCycleAndIdempotentMode(t *testing.T) {
+	ctx := context.Background()
+	repo := store.NewMemoryStore()
+	_ = repo.UpsertSource(ctx, store.Source{ID: "s1", Kind: store.SourceFolder, URIOrBucket: "tree", DisplayName: "Clips", Status: store.SourceOK})
+	videos := make([]store.Video, 5)
+	queue := make([]library.VideoItem, 5)
+	for i := range 5 {
+		uri := fmt.Sprintf("u%d", i)
+		videos[i] = store.Video{ID: fmt.Sprintf("%d", i), SourceID: "s1", ContentURI: uri, Title: fmt.Sprintf("v%d.mp4", i), DurationMS: 30000}
+		queue[i] = library.VideoItem{Video: videos[i]}
+	}
+	_ = repo.SyncSourceVideos(ctx, "s1", videos, nil)
+
+	be := &fakeBackend{}
+	del := &fakeDeleter{res: true}
+	ctrl := NewController(repo, be, nil)
+	ctrl.SetDeleter(del)
+	rng := rand.New(rand.NewPCG(7, 11))
+	ctrl.randIntn = rng.IntN
+
+	_ = ctrl.Open(ctx, queue[0], queue)
+	_ = ctrl.SetPlaybackMode(ctx, store.EndBehaviorShuffle)
+
+	// Calling SetPlaybackMode(Shuffle) again while already in shuffle must NOT reset the bag.
+	ctrl.mu.Lock()
+	bagBefore := append([]int(nil), ctrl.shuffleBag...)
+	ctrl.mu.Unlock()
+	_ = ctrl.SetPlaybackMode(ctx, store.EndBehaviorShuffle)
+	ctrl.mu.Lock()
+	bagAfter := append([]int(nil), ctrl.shuffleBag...)
+	ctrl.mu.Unlock()
+	if len(bagBefore) != len(bagAfter) {
+		t.Fatalf("expected idempotent SetPlaybackMode(shuffle) to preserve bag, got %v -> %v", bagBefore, bagAfter)
+	}
+	for i := range bagBefore {
+		if bagBefore[i] != bagAfter[i] {
+			t.Fatalf("expected idempotent SetPlaybackMode(shuffle) to preserve bag order, got %v -> %v", bagBefore, bagAfter)
+		}
+	}
+
+	// Play 2nd item (u0 already played, now playing 2nd), then delete it.
+	first := ctrl.Snapshot().Item.ContentURI
+	_ = ctrl.Next(ctx)
+	second := ctrl.Snapshot().Item.ContentURI
+	out, err := ctrl.DeleteCurrent(ctx)
+	if err != nil || !out.Deleted || out.QueueEmpty {
+		t.Fatalf("DeleteCurrent failed: out=%+v err=%v", out, err)
+	}
+
+	// The remaining 3 unplayed items must all play before `first` repeats.
+	seenAfterDelete := map[string]bool{ctrl.Snapshot().Item.ContentURI: true}
+	if seenAfterDelete[first] || seenAfterDelete[second] {
+		t.Fatalf("unexpected item immediately after delete: %s (first=%s, deleted=%s)", ctrl.Snapshot().Item.ContentURI, first, second)
+	}
+	for range 2 {
+		_ = ctrl.Next(ctx)
+		cur := ctrl.Snapshot().Item.ContentURI
+		if cur == first || cur == second || seenAfterDelete[cur] {
+			t.Fatalf("expected remaining unplayed item before repeating %s, got %s (seen=%v)", first, cur, seenAfterDelete)
+		}
+		seenAfterDelete[cur] = true
 	}
 }
