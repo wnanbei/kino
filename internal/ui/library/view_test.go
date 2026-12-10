@@ -1,8 +1,16 @@
 package library
 
 import (
+	"bytes"
 	"context"
+	"fmt"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"os"
+	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,6 +24,7 @@ import (
 type stubProvider struct {
 	albums      []androidmedia.PhotoAlbum
 	deletedURIs []string
+	thumbFn     func(uri, key string) (string, error)
 }
 
 func (s *stubProvider) PickFolder(context.Context) (androidmedia.PickedFolder, error) {
@@ -33,7 +42,10 @@ func (s *stubProvider) ListPhotoAlbums(context.Context) ([]androidmedia.PhotoAlb
 func (s *stubProvider) ListAlbumVideos(context.Context, string) ([]androidmedia.ScannedVideo, error) {
 	return nil, nil
 }
-func (s *stubProvider) GetThumbnail(context.Context, string, string) (string, error) {
+func (s *stubProvider) GetThumbnail(_ context.Context, uri, key string) (string, error) {
+	if s.thumbFn != nil {
+		return s.thumbFn(uri, key)
+	}
 	return "", nil
 }
 func (s *stubProvider) ExtractMetadata(context.Context, string) (androidmedia.VideoMetadata, error) {
@@ -406,6 +418,7 @@ func TestLibraryViewSimilarVideosFilterPreviewAndDelete(t *testing.T) {
 	}, nil)
 	_ = repo.SyncSourceVideos(ctx, "src-2", []store.Video{
 		{ID: "v2", SourceID: "src-2", ContentURI: "u2", Title: "copy.mp4", DurationMS: 32500, Width: 1920, Height: 1080, SizeBytes: 24 * mb, ModifiedAt: 2000, CapturedAt: 1700000000000},
+		{ID: "v4", SourceID: "src-2", ContentURI: "u4", Title: "compressed.mp4", DurationMS: 32500, Width: 1280, Height: 720, SizeBytes: 8 * mb, ModifiedAt: 2500, CapturedAt: 1700000000000},
 	}, nil)
 
 	svc := library.NewService(repo, prov)
@@ -441,8 +454,30 @@ func TestLibraryViewSimilarVideosFilterPreviewAndDelete(t *testing.T) {
 			t.Fatalf("expected %q in similar sheet texts %v", want, sheetTexts)
 		}
 	}
-	if slices.Contains(sheetTexts, "unique.mp4") {
-		t.Fatalf("did not expect unique.mp4 in similar groups: %v", sheetTexts)
+	if slices.Contains(sheetTexts, "unique.mp4") || slices.Contains(sheetTexts, "compressed.mp4") {
+		t.Fatalf("did not expect unique.mp4 or compressed.mp4 under default 3-way AND: %v", sheetTexts)
+	}
+
+	// Unchecking 文件大小 widens scope to include compressed.mp4 (same capture time + duration).
+	if err := tt.Click("文件大小"); err != nil {
+		t.Fatalf("Click 文件大小: %v", err)
+	}
+	tt.Frame()
+	if v.similarOpts.UseSize {
+		t.Fatalf("expected UseSize toggled off")
+	}
+	sheetTexts = tt.Texts()[slices.Index(tt.Texts(), "相似视频筛选"):]
+	if !slices.Contains(sheetTexts, "compressed.mp4") {
+		t.Fatalf("expected compressed.mp4 when 文件大小 unchecked, got %v", sheetTexts)
+	}
+
+	// Re-enabling 文件大小 narrows back to exact size matches.
+	if err := tt.Click("文件大小"); err != nil {
+		t.Fatalf("Click 文件大小 (re-enable): %v", err)
+	}
+	tt.Frame()
+	if !v.similarOpts.UseSize {
+		t.Fatalf("expected UseSize toggled back on")
 	}
 
 	// Previewing copy.mp4 opens the player on that item.
@@ -493,10 +528,147 @@ func TestLibraryViewSimilarVideosFilterPreviewAndDelete(t *testing.T) {
 		t.Fatalf("expected u2 deleted via provider, got %v", prov.deletedURIs)
 	}
 	remaining, _ := repo.ListVideos(ctx, "")
-	if len(remaining) != 2 {
-		t.Fatalf("expected 2 videos remaining in repo, got %d", len(remaining))
+	if len(remaining) != 3 {
+		t.Fatalf("expected 3 videos remaining in repo, got %d", len(remaining))
 	}
 	if len(v.similarGroups) != 0 {
 		t.Fatalf("expected 0 similar groups after deleting duplicate, got %d", len(v.similarGroups))
+	}
+}
+
+func TestLibraryViewSimilarSheetVirtualizesThumbnailsNoThrash(t *testing.T) {
+	ctx := context.Background()
+	repo := store.NewMemoryStore()
+	_ = repo.UpsertSource(ctx, store.Source{
+		ID:          "src-1",
+		Kind:        store.SourceFolder,
+		URIOrBucket: "content://tree/big",
+		DisplayName: "Big",
+		Status:      store.SourceOK,
+		AddedAt:     1,
+	})
+
+	// Create 100 duplicate pairs (200 videos total) — far exceeding defaultThumbCacheCap (120).
+	const pairs = 100
+	const mb = 1024 * 1024
+	videos := make([]store.Video, 0, pairs*2)
+	for i := range pairs {
+		baseCap := int64(1700000000000 + i*600000)
+		dur := int64(20000 + i*1000)
+		sz := int64((10 + i%5) * mb)
+		videos = append(videos,
+			store.Video{
+				ID:         fmt.Sprintf("a%d", i),
+				SourceID:   "src-1",
+				ContentURI: fmt.Sprintf("u-a-%d", i),
+				Title:      fmt.Sprintf("clip_%03d_a.mp4", i),
+				DurationMS: dur,
+				Width:      1920,
+				Height:     1080,
+				SizeBytes:  sz,
+				ModifiedAt: int64(1000 + i),
+				CapturedAt: baseCap,
+			},
+			store.Video{
+				ID:         fmt.Sprintf("b%d", i),
+				SourceID:   "src-1",
+				ContentURI: fmt.Sprintf("u-b-%d", i),
+				Title:      fmt.Sprintf("clip_%03d_b.mp4", i),
+				DurationMS: dur,
+				Width:      1920,
+				Height:     1080,
+				SizeBytes:  sz,
+				ModifiedAt: int64(2000 + i),
+				CapturedAt: baseCap,
+			},
+		)
+	}
+	_ = repo.SyncSourceVideos(ctx, "src-1", videos, nil)
+
+	// Prepare a single valid JPEG file on disk returned by stubProvider.GetThumbnail.
+	tmpDir := t.TempDir()
+	img := image.NewRGBA(image.Rect(0, 0, 16, 16))
+	for y := range 16 {
+		for x := range 16 {
+			img.SetRGBA(x, y, color.RGBA{R: 80, G: 160, B: 220, A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, nil); err != nil {
+		t.Fatalf("jpeg.Encode: %v", err)
+	}
+	thumbFile := filepath.Join(tmpDir, "thumb.jpg")
+	if err := os.WriteFile(thumbFile, buf.Bytes(), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	var thumbCalls atomic.Int32
+	prov := &stubProvider{
+		thumbFn: func(_, _ string) (string, error) {
+			thumbCalls.Add(1)
+			return thumbFile, nil
+		},
+	}
+
+	svc := library.NewService(repo, prov)
+	var v *View
+	thumbs := NewThumbManager(svc, prov, func(uri, thumbPath string, meta androidmedia.VideoMetadata) {
+		v.dispatch(func() {
+			v.ApplyThumbResult(uri, thumbPath, meta)
+		})
+	})
+	v = NewView(svc, thumbs, nil)
+
+	snap, err := svc.LoadSnapshot(ctx)
+	if err != nil {
+		t.Fatalf("LoadSnapshot: %v", err)
+	}
+	v.SetSnapshot(snap)
+
+	tt := ui.NewTester(v.View, 412, 860)
+	if err := tt.Click("相似视频"); err != nil {
+		t.Fatalf("Click 相似视频: %v", err)
+	}
+	settleSheet(tt)
+	if !v.similarSheetOpen {
+		t.Fatalf("expected similarSheetOpen=true")
+	}
+
+	// Wait until background thumbnail loading for currently visible rows settles.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		thumbs.mu.Lock()
+		inFlight := len(thumbs.inFlight)
+		thumbs.mu.Unlock()
+		if inFlight == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	callsAfterSettle := thumbCalls.Load()
+	if callsAfterSettle == 0 {
+		t.Fatalf("expected visible thumbnails to be loaded")
+	}
+	if callsAfterSettle >= 80 {
+		t.Fatalf("expected virtualized list to load only visible rows (<80), got %d calls", callsAfterSettle)
+	}
+
+	// Render 20 additional frames: must NOT trigger any further GetThumbnail calls (no thrash/flicker).
+	for range 20 {
+		tt.Frame()
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := thumbCalls.Load(); got != callsAfterSettle {
+		t.Fatalf("thumbnail thrashing detected: GetThumbnail calls grew from %d to %d across 20 idle frames", callsAfterSettle, got)
+	}
+
+	// Idempotent ApplyThumbResult with unchanged ThumbPath must NOT mark filteredDirty.
+	v.ApplyThumbResult("u-a-0", thumbFile, androidmedia.VideoMetadata{})
+	v.filteredVideos()
+	v.ApplyThumbResult("u-a-0", thumbFile, androidmedia.VideoMetadata{})
+	if v.filteredDirty {
+		t.Fatalf("expected redundant ApplyThumbResult not to mark filteredDirty")
 	}
 }

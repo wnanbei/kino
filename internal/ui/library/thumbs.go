@@ -13,7 +13,7 @@ import (
 	"github.com/wnanbei/kino/plugins/androidmedia"
 )
 
-const defaultThumbCacheCap = 80
+const defaultThumbCacheCap = 120
 
 type thumbEntry struct {
 	uri string

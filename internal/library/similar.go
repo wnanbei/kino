@@ -1,7 +1,6 @@
 package library
 
 import (
-	"math"
 	"sort"
 
 	"github.com/wnanbei/kino/internal/store"
@@ -250,112 +249,68 @@ func evaluateSimilarPair(a, b store.Video, opts SimilarOptions) pairEval {
 	minDur := min(a.DurationMS, b.DurationMS)
 	minSize := min(a.SizeBytes, b.SizeBytes)
 
-	// Capture time signals (strictly genuine CapturedAt > 0; never fall back to ModifiedAt).
+	// Capture time predicate (strictly genuine CapturedAt > 0; never fall back to ModifiedAt).
 	capExact := bothCap && capDiff <= 5_000
 	capStartEnd := bothCap && bothDur && minDur > 5_000 && absInt64(capDiff-minDur) <= 5_000
 	capMatch := capExact || capStartEnd
-	capContradicted := opts.UseCapturedAt && bothCap && capDiff > 5*60_000 && !capStartEnd
 
-	// Duration signals.
+	// Duration predicate: <= 500ms for <10s clips, 1% clamped to [500ms, 2000ms] for longer clips.
 	durExact := bothDur && durDiff <= 500
-	var durCloseTol int64
-	if minDur < 10_000 {
-		durCloseTol = max(500, minDur/10)
-	} else {
-		durCloseTol = clampInt64(minDur*2/100, 1000, 3000)
+	durTol := int64(500)
+	if minDur >= 10_000 {
+		durTol = clampInt64(minDur/100, 500, 2000)
 	}
-	durClose := bothDur && durDiff <= durCloseTol
-	durStrict := bothDur && minDur >= 10_000 && durDiff <= 250
+	durMatch := bothDur && durDiff <= durTol
 
-	// Size signals.
+	// Size predicate: within 5% (minimum 64 KB).
 	sizeExact := bothSize && sizeDiff == 0
-	sizeCloseTol := max(64*1024, minSize*5/100)
-	sizeClose := bothSize && sizeDiff <= sizeCloseTol
-	sizeVeryClose := bothSize && sizeDiff <= max(16*1024, minSize/100)
+	sizeMatch := bothSize && sizeDiff <= max(64*1024, minSize*5/100)
 
-	// Aspect ratio compatibility (when both have dimensions).
-	aspectCompatible := true
-	if a.Width > 0 && a.Height > 0 && b.Width > 0 && b.Height > 0 {
-		ra := float64(a.Width) / float64(a.Height)
-		rb := float64(b.Width) / float64(b.Height)
-		if math.Abs(ra-rb) > 0.08 {
-			aspectCompatible = false
-		}
+	// Strict conjunction across all enabled criteria.
+	if opts.UseCapturedAt && !capMatch {
+		return pairEval{}
+	}
+	if opts.UseDuration && !durMatch {
+		return pairEval{}
+	}
+	if opts.UseSize && !sizeMatch {
+		return pairEval{}
 	}
 
-	// Single-criterion mode.
-	if active == 1 {
+	switch active {
+	case 3:
+		if capExact && durExact && sizeExact {
+			return pairEval{MatchHigh, 100, durDiff, sizeDiff, "拍摄时间、时长与大小完全一致"}
+		}
+		return pairEval{MatchHigh, 94, durDiff, sizeDiff, "拍摄时间、时长与大小均符合"}
+	case 2:
+		switch {
+		case opts.UseCapturedAt && opts.UseDuration:
+			if bothSize && !sizeMatch {
+				return pairEval{MatchHigh, 90, durDiff, sizeDiff, "拍摄时间与时长符合（大小不同）"}
+			}
+			return pairEval{MatchHigh, 90, durDiff, sizeDiff, "拍摄时间与时长符合"}
+		case opts.UseDuration && opts.UseSize:
+			if durExact && sizeExact {
+				return pairEval{MatchHigh, 88, durDiff, sizeDiff, "时长与文件大小完全一致"}
+			}
+			return pairEval{MatchHigh, 86, durDiff, sizeDiff, "时长与文件大小符合"}
+		case opts.UseCapturedAt && opts.UseSize:
+			return pairEval{MatchHigh, 84, durDiff, sizeDiff, "拍摄时间与文件大小符合"}
+		}
+	case 1:
 		switch {
 		case opts.UseCapturedAt:
-			if capExact {
-				return pairEval{MatchMedium, 60, durDiff, sizeDiff, "拍摄时间相同（相差 ≤5 秒）"}
-			}
+			return pairEval{MatchMedium, 60, durDiff, sizeDiff, "拍摄时间相近"}
 		case opts.UseDuration:
-			if bothDur && minDur >= 3_000 && durDiff <= 500 {
-				return pairEval{MatchMedium, 60, durDiff, sizeDiff, "视频时长相近（相差 ≤0.5 秒）"}
-			}
+			return pairEval{MatchMedium, 60, durDiff, sizeDiff, "视频时长相近"}
 		case opts.UseSize:
 			if sizeExact {
 				return pairEval{MatchHigh, 80, durDiff, sizeDiff, "文件大小完全一致"}
 			}
-			if bothSize && minSize >= 100*1024 && sizeVeryClose {
-				return pairEval{MatchMedium, 60, durDiff, sizeDiff, "文件大小非常接近"}
-			}
-		}
-		return pairEval{}
-	}
-
-	// Multi-signal mode (2 or 3 criteria enabled).
-	// 1. Exact size + exact duration.
-	if opts.UseSize && opts.UseDuration && sizeExact && durExact {
-		if opts.UseCapturedAt && capMatch {
-			return pairEval{MatchHigh, 100, durDiff, sizeDiff, "拍摄时间、时长与大小完全一致"}
-		}
-		return pairEval{MatchHigh, 96, durDiff, sizeDiff, "时长与文件大小完全一致"}
-	}
-
-	// 2. All three signals close.
-	if opts.UseCapturedAt && capMatch && opts.UseDuration && durClose && opts.UseSize && sizeClose {
-		return pairEval{MatchHigh, 94, durDiff, sizeDiff, "拍摄时间、时长与大小均一致"}
-	}
-
-	// 3. Capture time + duration match (handles compressed/transcoded copy with different size).
-	if opts.UseCapturedAt && capMatch && opts.UseDuration && durClose {
-		if opts.UseSize && bothSize && !sizeClose {
-			return pairEval{MatchHigh, 90, durDiff, sizeDiff, "拍摄时间与时长一致（大小不同，疑似压缩/转码版）"}
-		}
-		return pairEval{MatchHigh, 90, durDiff, sizeDiff, "拍摄时间与时长一致"}
-	}
-
-	// 4. Duration + size match.
-	if opts.UseDuration && durClose && opts.UseSize && sizeClose {
-		if !capContradicted {
-			return pairEval{MatchHigh, 86, durDiff, sizeDiff, "时长与文件大小相近"}
-		}
-		if durExact && sizeVeryClose {
-			return pairEval{MatchMedium, 68, durDiff, sizeDiff, "时长与大小一致（拍摄时间不同）"}
+			return pairEval{MatchMedium, 60, durDiff, sizeDiff, "文件大小相近"}
 		}
 	}
-
-	// 5. Capture time + size match when duration is missing or disabled.
-	if opts.UseCapturedAt && capMatch && opts.UseSize && sizeClose && (!opts.UseDuration || !bothDur) {
-		return pairEval{MatchHigh, 84, durDiff, sizeDiff, "拍摄时间与文件大小一致"}
-	}
-
-	// 6. Exact file size (>= 64 KB) when duration is missing or disabled and capture time doesn't contradict.
-	if opts.UseSize && sizeExact && a.SizeBytes >= 64*1024 && (!opts.UseDuration || !bothDur) && !capContradicted {
-		return pairEval{MatchHigh, 82, durDiff, sizeDiff, "文件大小完全一致"}
-	}
-
-	// 7. Strict duration match for transcoded copies where CapturedAt was stripped.
-	if opts.UseDuration && durStrict && !capContradicted && aspectCompatible {
-		// Guard against unrelated short clips with exact round-second durations (e.g. 15.000s) and no capture dates.
-		if a.DurationMS%1000 == 0 && b.DurationMS%1000 == 0 && a.CapturedAt == 0 && b.CapturedAt == 0 && minDur < 60_000 {
-			return pairEval{}
-		}
-		return pairEval{MatchMedium, 64, durDiff, sizeDiff, "时长高度一致（大小不同，疑似压缩/转码版）"}
-	}
-
 	return pairEval{}
 }
 

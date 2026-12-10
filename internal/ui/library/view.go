@@ -26,6 +26,21 @@ type uiKey struct {
 	id   any
 }
 
+type similarRowKind uint8
+
+const (
+	similarRowHeader similarRowKind = iota
+	similarRowVideo
+)
+
+type similarRow struct {
+	kind     similarRowKind
+	key      string
+	groupIdx int
+	videoIdx int
+	isLast   bool
+}
+
 // View renders the curated local video library, source filters, and bottom sheets.
 type View struct {
 	svc      *library.Service
@@ -64,6 +79,8 @@ type View struct {
 	similarSheetOpen   bool
 	similarOpts        library.SimilarOptions
 	similarGroups      []library.SimilarGroup
+	similarRows        []similarRow
+	similarListState   ui.ListState
 	similarSelected    map[string]bool
 	similarConfirmOpen bool
 	similarDeleting    bool
@@ -136,37 +153,47 @@ func (v *View) SetSnapshot(snap library.Snapshot) {
 
 // ApplyThumbResult updates in-memory video metadata/thumb path after background decoding.
 func (v *View) ApplyThumbResult(uri, thumbPath string, meta androidmedia.VideoMetadata) {
-	updated := false
+	thumbUpdated := false
+	metaUpdated := false
 	for i := range v.videos {
 		if v.videos[i].ContentURI != uri {
 			continue
 		}
-		if thumbPath != "" {
+		if thumbPath != "" && v.videos[i].ThumbPath != thumbPath {
 			v.videos[i].ThumbPath = thumbPath
-			updated = true
+			thumbUpdated = true
 		}
-		if meta.DurationMS > 0 {
+		if meta.DurationMS > 0 && v.videos[i].DurationMS != meta.DurationMS {
 			v.videos[i].DurationMS = meta.DurationMS
-			updated = true
+			metaUpdated = true
 		}
-		if meta.Width > 0 {
+		if meta.Width > 0 && v.videos[i].Width != meta.Width {
 			v.videos[i].Width = meta.Width
-			updated = true
+			metaUpdated = true
 		}
-		if meta.Height > 0 {
+		if meta.Height > 0 && v.videos[i].Height != meta.Height {
 			v.videos[i].Height = meta.Height
-			updated = true
+			metaUpdated = true
 		}
-		if meta.CapturedAt > 0 {
+		if meta.CapturedAt > 0 && v.videos[i].CapturedAt != meta.CapturedAt {
 			v.videos[i].CapturedAt = meta.CapturedAt
-			updated = true
+			metaUpdated = true
 		}
 	}
-	if updated {
-		v.filteredDirty = true
-		if v.similarSheetOpen {
-			v.recomputeSimilarGroups()
+	if thumbUpdated {
+		for gi := range v.similarGroups {
+			for vi := range v.similarGroups[gi].Videos {
+				if v.similarGroups[gi].Videos[vi].ContentURI == uri {
+					v.similarGroups[gi].Videos[vi].ThumbPath = thumbPath
+				}
+			}
 		}
+	}
+	if thumbUpdated || metaUpdated {
+		v.filteredDirty = true
+	}
+	if metaUpdated && v.similarSheetOpen {
+		v.recomputeSimilarGroups()
 	}
 }
 
@@ -1000,6 +1027,24 @@ func (v *View) sourceName(sourceID string) string {
 
 func (v *View) recomputeSimilarGroups() {
 	v.similarGroups = library.FindSimilarVideos(v.videosInCurrentScope(), v.similarOpts)
+	rows := make([]similarRow, 0, len(v.similarGroups)*3)
+	for gi, g := range v.similarGroups {
+		rows = append(rows, similarRow{
+			kind:     similarRowHeader,
+			key:      "h:" + g.ID,
+			groupIdx: gi,
+		})
+		for vi, vid := range g.Videos {
+			rows = append(rows, similarRow{
+				kind:     similarRowVideo,
+				key:      "v:" + g.ID + ":" + vid.ContentURI,
+				groupIdx: gi,
+				videoIdx: vi,
+				isLast:   vi == len(g.Videos)-1,
+			})
+		}
+	}
+	v.similarRows = rows
 }
 
 func (v *View) openSimilarSheet() {
@@ -1010,6 +1055,7 @@ func (v *View) openSimilarSheet() {
 	v.similarSheetOpen = true
 	v.similarConfirmOpen = false
 	v.similarFeedback = ""
+	v.similarListState = ui.ListState{}
 	if v.similarSelected == nil {
 		v.similarSelected = make(map[string]bool)
 	}
@@ -1214,6 +1260,7 @@ func (v *View) renderSimilarSheet(c *ui.Context, p theme.Palette) {
 				v.renderSimilarCriterionChip(c, "视频时长", &v.similarOpts.UseDuration, p)
 				v.renderSimilarCriterionChip(c, "文件大小", &v.similarOpts.UseSize, p)
 			})
+			ui.Text(c, "需同时满足已选条件，取消部分条件可扩宽筛选范围").FontSize(11).TextColor(p.TextMuted)
 
 			if v.similarScanning {
 				ui.Text(c, fmt.Sprintf("正在补全视频元数据 (%d/%d)...", v.similarScanDone, v.similarScanTotal)).
@@ -1236,7 +1283,7 @@ func (v *View) renderSimilarSheet(c *ui.Context, p theme.Palette) {
 						ui.Icon(c, icons.Similar).Size(22, 22).TextColor(p.TextMuted)
 					})
 					ui.Text(c, "未发现相似视频").FontSize(15).FontWeight(600).TextColor(p.TextPrimary)
-					ui.Text(c, "当前筛选条件下未检测到重复或高度相似的视频，可尝试调整上方筛选条件。").
+					ui.Text(c, "当前需同时满足已选条件，可点击取消上方部分条件以扩宽筛选范围。").
 						FontSize(12).TextColor(p.TextMuted).TextAlign(ui.Center)
 				})
 				return
@@ -1267,14 +1314,16 @@ func (v *View) renderSimilarSheet(c *ui.Context, p theme.Palette) {
 				}
 			})
 
-			// Scrollable groups list
-			ui.Scroll(c).FillWidth().Grow(1).Children(func() {
-				ui.Column(c).FillWidth().Gap(10).Children(func() {
-					for _, group := range v.similarGroups {
-						v.renderSimilarGroupCard(c, group, p)
-					}
-				})
-			})
+			// Virtualized scrollable groups list
+			v.similarListState.Key = func(i int) any { return v.similarRows[i].key }
+			ui.List(c, &v.similarListState, len(v.similarRows), func(i int) {
+				row := v.similarRows[i]
+				if row.kind == similarRowHeader {
+					v.renderSimilarGroupHeaderRow(c, v.similarGroups[row.groupIdx], p)
+				} else {
+					v.renderSimilarVideoRow(c, v.similarGroups[row.groupIdx], row.videoIdx, row.isLast, p)
+				}
+			}).FillWidth().Grow(1).Basis(0)
 
 			// Sticky bottom action bar
 			if v.similarConfirmOpen {
@@ -1359,11 +1408,12 @@ func (v *View) renderSimilarCriterionChip(c *ui.Context, label string, field *bo
 		*field = next
 		v.similarConfirmOpen = false
 		v.similarFeedback = ""
+		v.similarListState = ui.ListState{}
 		v.recomputeSimilarGroups()
 	}
 }
 
-func (v *View) renderSimilarGroupCard(c *ui.Context, group library.SimilarGroup, p theme.Palette) {
+func (v *View) renderSimilarGroupHeaderRow(c *ui.Context, group library.SimilarGroup, p theme.Palette) {
 	confLabel := "可能相似"
 	confBg := p.BgSurface
 	confFg := p.Warning
@@ -1373,97 +1423,104 @@ func (v *View) renderSimilarGroupCard(c *ui.Context, group library.SimilarGroup,
 		confFg = p.AccentText
 	}
 
-	ui.Column(c.Key(uiKey{"simgroup", group.ID})).FillWidth().Padding(10).Radius(14).
-		Background(p.BgElevated).Border(1, p.Border).Gap(8).Children(func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-			ui.Text(c, confLabel).FontSize(11).FontWeight(600).Padding(2, 7).Radius(6).
-				Background(confBg).TextColor(confFg)
-			ui.Text(c, group.Reason).FontSize(12).TextColor(p.TextPrimary).MaxLines(1).Ellipsis("...").Grow(1)
-			ui.Text(c, fmt.Sprintf("%d 个", len(group.Videos))).FontSize(11).TextColor(p.TextMuted)
-		})
+	ui.Row(c).FillWidth().Padding(10, 10, 6, 10).Radius(14, 14, 0, 0).
+		Background(p.BgElevated).AlignItems(ui.Center).Gap(6).Children(func() {
+		ui.Text(c, confLabel).FontSize(11).FontWeight(600).Padding(2, 7).Radius(6).
+			Background(confBg).TextColor(confFg)
+		ui.Text(c, group.Reason).FontSize(12).TextColor(p.TextPrimary).MaxLines(1).Ellipsis("...").Grow(1)
+		ui.Text(c, fmt.Sprintf("%d 个", len(group.Videos))).FontSize(11).TextColor(p.TextMuted)
+	})
+}
 
-		groupItems := make([]library.VideoItem, len(group.Videos))
-		for i, gv := range group.Videos {
-			groupItems[i] = library.VideoItem{Video: gv}
-		}
+func (v *View) renderSimilarVideoRow(c *ui.Context, group library.SimilarGroup, idx int, isLast bool, p theme.Palette) {
+	vid := group.Videos[idx]
+	checked := v.similarSelected[vid.ContentURI]
+	uri := vid.ContentURI
+	title := vid.Title
 
-		for idx, vid := range group.Videos {
-			checked := v.similarSelected[vid.ContentURI]
-			uri := vid.ContentURI
-			title := vid.Title
+	outer := ui.Box(c).FillWidth().Background(p.BgElevated)
+	if isLast {
+		outer.Padding(0, 10, 10, 10).Radius(0, 0, 14, 14).Margin(0, 0, 10, 0)
+	} else {
+		outer.Padding(0, 10, 6, 10)
+	}
 
-			ui.Row(c.Key(uiKey{"simitem", uri})).FillWidth().Padding(6).Radius(10).
-				Background(p.BgSurface).Border(1, p.Border).AlignItems(ui.Center).Gap(8).Children(func() {
-				// Selection checkbox
-				chkBg := p.BgElevated
-				chkBorder := p.Border
+	outer.Children(func() {
+		ui.Row(c).FillWidth().Padding(6).Radius(10).
+			Background(p.BgSurface).Border(1, p.Border).AlignItems(ui.Center).Gap(8).Children(func() {
+			// Selection checkbox
+			chkBg := p.BgElevated
+			chkBorder := p.Border
+			if checked {
+				chkBg = p.Danger
+				chkBorder = p.Danger
+			}
+			chk := ui.ButtonBase(c.Key(uiKey{"sim-chk", uri})).Size(26, 26).Radius(7).
+				Background(chkBg).Border(1, chkBorder).Label(fmt.Sprintf("勾选 %s", title))
+			chk.Children(func() {
 				if checked {
-					chkBg = p.Danger
-					chkBorder = p.Danger
+					ui.Icon(c, icons.Check).Size(15, 15).TextColor(ui.Hex("#FFFFFF"))
 				}
-				chk := ui.ButtonBase(c.Key(uiKey{"sim-chk", uri})).Size(26, 26).Radius(7).
-					Background(chkBg).Border(1, chkBorder).Label(fmt.Sprintf("勾选 %s", title))
-				chk.Children(func() {
-					if checked {
-						ui.Icon(c, icons.Check).Size(15, 15).TextColor(ui.Hex("#FFFFFF"))
-					}
-				})
-				if chk.Clicked() {
-					v.similarSelected[uri] = !checked
-					v.similarConfirmOpen = false
-				}
-
-				// Thumbnail preview button
-				thumbBtn := ui.ButtonBase(c.Key(uiKey{"sim-play", uri})).Size(72, 46).Radius(8).Clip().
-					Background(p.BgElevated).Border(1, p.Border).Label(fmt.Sprintf("预览 %s", title))
-				thumbBtn.Children(func() {
-					var bmp *ui.Bitmap
-					if v.thumbs != nil {
-						bmp = v.thumbs.Get(uri, vid.ThumbPath, false)
-					}
-					if bmp != nil {
-						ui.Image(c, bmp).Fill().Fit(ui.Cover)
-					} else {
-						ui.Column(c).Fill().Center().Children(func() {
-							ui.Icon(c, icons.Play).Size(16, 16).TextColor(p.TextMuted)
-						})
-					}
-					if dur := library.FormatDuration(vid.DurationMS); dur != "" {
-						ui.Text(c, dur).Absolute().Right(3).Bottom(3).FontSize(10).FontWeight(600).
-							Padding(1, 4).Radius(4).Background(p.Scrim).TextColor(p.OnScrim)
-					}
-				})
-				if thumbBtn.Clicked() && v.OnOpenVideo != nil {
-					v.OnOpenVideo(groupItems[idx], groupItems)
-				}
-
-				// Metadata
-				ui.Column(c).Grow(1).Basis(0).MinWidth(0).Gap(2).Children(func() {
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(4).Children(func() {
-						ui.Text(c, title).FontSize(13).FontWeight(500).TextColor(p.TextPrimary).
-							MaxLines(1).Ellipsis("...").Grow(1)
-						if idx == 0 {
-							ui.Text(c, "建议保留").FontSize(10).FontWeight(600).Padding(1, 5).Radius(4).
-								Background(p.BgElevated).TextColor(p.Accent)
-						}
-					})
-
-					metaLine := library.FormatSize(vid.SizeBytes)
-					if dur := library.FormatDuration(vid.DurationMS); dur != "" {
-						metaLine = dur + " · " + metaLine
-					}
-					if vid.Width > 0 && vid.Height > 0 {
-						metaLine += fmt.Sprintf(" · %dx%d", vid.Width, vid.Height)
-					}
-					ui.Text(c, metaLine).FontSize(11).TextColor(p.TextMuted).MaxLines(1).Ellipsis("...")
-
-					capStr := "无拍摄时间"
-					if vid.CapturedAt > 0 {
-						capStr = time.UnixMilli(vid.CapturedAt).Format("2006-01-02 15:04:05")
-					}
-					ui.Text(c, v.sourceName(vid.SourceID)+" · "+capStr).FontSize(11).TextColor(p.TextMuted).MaxLines(1).Ellipsis("...")
-				})
 			})
-		}
+			if chk.Clicked() {
+				v.similarSelected[uri] = !checked
+				v.similarConfirmOpen = false
+			}
+
+			// Thumbnail preview box (stack layout so absolute duration badge overlays cleanly)
+			thumbBox := ui.Box(c.Key(uiKey{"sim-play", uri})).Size(72, 46).Radius(8).Clip().
+				Background(p.BgElevated).Border(1, p.Border).Role(ui.RoleButton).Label(fmt.Sprintf("预览 %s", title))
+			thumbBox.Children(func() {
+				var bmp *ui.Bitmap
+				if v.thumbs != nil {
+					bmp = v.thumbs.Get(uri, vid.ThumbPath, false)
+				}
+				if bmp != nil {
+					ui.Image(c, bmp).Fill().Fit(ui.Cover)
+				} else {
+					ui.Column(c).Fill().Center().Children(func() {
+						ui.Icon(c, icons.Play).Size(16, 16).TextColor(p.TextMuted)
+					})
+				}
+				if dur := library.FormatDuration(vid.DurationMS); dur != "" {
+					ui.Text(c, dur).Absolute().Right(3).Bottom(3).FontSize(10).FontWeight(600).
+						Padding(1, 4).Radius(4).Background(p.Scrim).TextColor(p.OnScrim)
+				}
+			})
+			if thumbBox.Clicked() && v.OnOpenVideo != nil {
+				groupItems := make([]library.VideoItem, len(group.Videos))
+				for i, gv := range group.Videos {
+					groupItems[i] = library.VideoItem{Video: gv}
+				}
+				v.OnOpenVideo(groupItems[idx], groupItems)
+			}
+
+			// Metadata
+			ui.Column(c).Grow(1).Basis(0).MinWidth(0).Gap(2).Children(func() {
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(4).Children(func() {
+					ui.Text(c, title).FontSize(13).FontWeight(500).TextColor(p.TextPrimary).
+						MaxLines(1).Ellipsis("...").Grow(1)
+					if idx == 0 {
+						ui.Text(c, "建议保留").FontSize(10).FontWeight(600).Padding(1, 5).Radius(4).
+							Background(p.BgElevated).TextColor(p.Accent)
+					}
+				})
+
+				metaLine := library.FormatSize(vid.SizeBytes)
+				if dur := library.FormatDuration(vid.DurationMS); dur != "" {
+					metaLine = dur + " · " + metaLine
+				}
+				if vid.Width > 0 && vid.Height > 0 {
+					metaLine += fmt.Sprintf(" · %dx%d", vid.Width, vid.Height)
+				}
+				ui.Text(c, metaLine).FontSize(11).TextColor(p.TextMuted).MaxLines(1).Ellipsis("...")
+
+				capStr := "无拍摄时间"
+				if vid.CapturedAt > 0 {
+					capStr = time.UnixMilli(vid.CapturedAt).Format("2006-01-02 15:04:05")
+				}
+				ui.Text(c, v.sourceName(vid.SourceID)+" · "+capStr).FontSize(11).TextColor(p.TextMuted).MaxLines(1).Ellipsis("...")
+			})
+		})
 	})
 }
