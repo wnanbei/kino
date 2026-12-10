@@ -1,7 +1,7 @@
 {
   "name": "Kino",
   "identifier": "com.wnanbei.kino",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "icon": "assets/icon.png",
   "out": "build",
   "android": {
