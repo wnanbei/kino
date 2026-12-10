@@ -1071,7 +1071,7 @@ func (v *View) openSimilarSheet() {
 	}
 	needCount := 0
 	for _, vid := range scopeVideos {
-		if !skip[vid.ContentURI] && (vid.DurationMS == 0 || vid.CapturedAt == 0) {
+		if !skip[vid.ContentURI] && (vid.DurationMS == 0 || vid.CapturedAt == 0 || vid.Width == 0 || vid.Height == 0) {
 			needCount++
 		}
 	}
@@ -1255,10 +1255,13 @@ func (v *View) renderSimilarSheet(c *ui.Context, p theme.Palette) {
 			})
 
 			// Filter criteria chips
-			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-				v.renderSimilarCriterionChip(c, "拍摄时间", &v.similarOpts.UseCapturedAt, p)
-				v.renderSimilarCriterionChip(c, "视频时长", &v.similarOpts.UseDuration, p)
-				v.renderSimilarCriterionChip(c, "文件大小", &v.similarOpts.UseSize, p)
+			ui.ScrollHorizontal(c).FillWidth().Scrollbars(false).Children(func() {
+				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+					v.renderSimilarCriterionChip(c, "拍摄时间", &v.similarOpts.UseCapturedAt, p)
+					v.renderSimilarCriterionChip(c, "视频时长", &v.similarOpts.UseDuration, p)
+					v.renderSimilarCriterionChip(c, "文件大小", &v.similarOpts.UseSize, p)
+					v.renderSimilarCriterionChip(c, "分辨率", &v.similarOpts.UseResolution, p)
+				})
 			})
 			ui.Text(c, "需同时满足已选条件，取消部分条件可扩宽筛选范围").FontSize(11).TextColor(p.TextMuted)
 
@@ -1389,21 +1392,9 @@ func (v *View) renderSimilarCriterionChip(c *ui.Context, label string, field *bo
 	}
 	if btn.Clicked() {
 		next := !active
-		if !next {
-			enabledCount := 0
-			if v.similarOpts.UseCapturedAt {
-				enabledCount++
-			}
-			if v.similarOpts.UseDuration {
-				enabledCount++
-			}
-			if v.similarOpts.UseSize {
-				enabledCount++
-			}
-			if enabledCount <= 1 {
-				v.similarFeedback = "至少保留一项筛选条件"
-				return
-			}
+		if !next && v.similarOpts.ActiveCount() <= 1 {
+			v.similarFeedback = "至少保留一项筛选条件"
+			return
 		}
 		*field = next
 		v.similarConfirmOpen = false

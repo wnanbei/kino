@@ -31,20 +31,24 @@ func TestFindSimilarVideos(t *testing.T) {
 		}
 	})
 
-	t.Run("default requires all three criteria; unchecking size widens to compressed copy", func(t *testing.T) {
+	t.Run("default requires all four criteria; unchecking size and resolution widens to compressed copy", func(t *testing.T) {
 		videos := []store.Video{
 			{ID: "1", ContentURI: "u_small", Title: "wechat_compressed.mp4", DurationMS: 41230, Width: 1280, Height: 720, SizeBytes: 8 * mb, ModifiedAt: 500, CapturedAt: 1700000000000},
 			{ID: "2", ContentURI: "u_orig", Title: "VID_original.mp4", DurationMS: 41350, Width: 3840, Height: 2160, SizeBytes: 85 * mb, ModifiedAt: 1000, CapturedAt: 1700000001000},
 		}
-		// Default (all 3 enabled): size differs significantly -> must NOT match.
+		// Default (all 4 enabled): size & resolution differ -> must NOT match.
 		if g := FindSimilarVideos(videos, DefaultSimilarOptions()); len(g) != 0 {
-			t.Fatalf("expected 0 groups when all 3 criteria required and size differs, got %+v", g)
+			t.Fatalf("expected 0 groups when all 4 criteria required, got %+v", g)
+		}
+		// Unchecking only UseSize still requires resolution -> must NOT match.
+		if g := FindSimilarVideos(videos, SimilarOptions{UseCapturedAt: true, UseDuration: true, UseResolution: true}); len(g) != 0 {
+			t.Fatalf("expected 0 groups when resolution still enabled and differs, got %+v", g)
 		}
 
-		// Uncheck UseSize -> widens to catch compressed copy while recommending higher-res original.
-		groups := FindSimilarVideos(videos, SimilarOptions{UseCapturedAt: true, UseDuration: true, UseSize: false})
+		// Uncheck both UseSize and UseResolution -> widens to catch compressed copy while recommending higher-res original.
+		groups := FindSimilarVideos(videos, SimilarOptions{UseCapturedAt: true, UseDuration: true})
 		if len(groups) != 1 {
-			t.Fatalf("expected 1 group when UseSize=false, got %d", len(groups))
+			t.Fatalf("expected 1 group when UseSize=false and UseResolution=false, got %d", len(groups))
 		}
 		if groups[0].Confidence != MatchHigh {
 			t.Fatalf("expected MatchHigh, got %v", groups[0].Confidence)
@@ -54,11 +58,31 @@ func TestFindSimilarVideos(t *testing.T) {
 		}
 	})
 
-	t.Run("start vs end capturedAt discrepancy", func(t *testing.T) {
+	t.Run("resolution criterion matches rotated dimensions and rejects different resolutions", func(t *testing.T) {
+		diffRes := []store.Video{
+			{ID: "1", ContentURI: "u1", Title: "1080p.mp4", DurationMS: 30000, Width: 1920, Height: 1080, SizeBytes: 20 * mb, CapturedAt: 1700000000000},
+			{ID: "2", ContentURI: "u2", Title: "720p.mp4", DurationMS: 30000, Width: 1280, Height: 720, SizeBytes: 20 * mb, CapturedAt: 1700000000000},
+		}
+		if g := FindSimilarVideos(diffRes, DefaultSimilarOptions()); len(g) != 0 {
+			t.Fatalf("expected 0 groups when resolution differs under default 4-way AND, got %+v", g)
+		}
+		if g := FindSimilarVideos(diffRes, SimilarOptions{UseCapturedAt: true, UseDuration: true, UseSize: true}); len(g) != 1 {
+			t.Fatalf("expected 1 group when UseResolution=false, got %d", len(g))
+		}
+		gResOnly := FindSimilarVideos([]store.Video{
+			{ID: "1", ContentURI: "u1", Title: "a.mp4", Width: 1920, Height: 1080},
+			{ID: "2", ContentURI: "u2", Title: "b.mp4", Width: 1080, Height: 1920},
+		}, SimilarOptions{UseResolution: true})
+		if len(gResOnly) != 1 || gResOnly[0].Confidence != MatchMedium || gResOnly[0].Reason != "视频分辨率一致" {
+			t.Fatalf("expected rotated 1920x1080/1080x1920 match under UseResolution only, got %+v", gResOnly)
+		}
+	})
+
+	t.Run("start vs end capturedAt discrepancy with rotated resolution", func(t *testing.T) {
 		// MediaStore DATE_TAKEN vs mvhd creation_time differing by video duration (30s).
 		videos := []store.Video{
-			{ID: "1", ContentURI: "u1", Title: "a.mp4", DurationMS: 30000, SizeBytes: 20 * mb, CapturedAt: 1700000000000},
-			{ID: "2", ContentURI: "u2", Title: "b.mp4", DurationMS: 30000, SizeBytes: 20 * mb, CapturedAt: 1700000030000},
+			{ID: "1", ContentURI: "u1", Title: "a.mp4", DurationMS: 30000, Width: 1920, Height: 1080, SizeBytes: 20 * mb, CapturedAt: 1700000000000},
+			{ID: "2", ContentURI: "u2", Title: "b.mp4", DurationMS: 30000, Width: 1080, Height: 1920, SizeBytes: 20 * mb, CapturedAt: 1700000030000},
 		}
 		groups := FindSimilarVideos(videos, DefaultSimilarOptions())
 		if len(groups) != 1 || groups[0].Confidence != MatchHigh {

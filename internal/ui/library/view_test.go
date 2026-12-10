@@ -455,29 +455,38 @@ func TestLibraryViewSimilarVideosFilterPreviewAndDelete(t *testing.T) {
 		}
 	}
 	if slices.Contains(sheetTexts, "unique.mp4") || slices.Contains(sheetTexts, "compressed.mp4") {
-		t.Fatalf("did not expect unique.mp4 or compressed.mp4 under default 3-way AND: %v", sheetTexts)
+		t.Fatalf("did not expect unique.mp4 or compressed.mp4 under default 4-way AND: %v", sheetTexts)
+	}
+	if !slices.Contains(sheetTexts, "分辨率") {
+		t.Fatalf("expected 分辨率 chip in similar sheet texts %v", sheetTexts)
 	}
 
-	// Unchecking 文件大小 widens scope to include compressed.mp4 (same capture time + duration).
+	// Unchecking both 文件大小 and 分辨率 widens scope to include compressed.mp4 (1280x720, 8MB).
 	if err := tt.Click("文件大小"); err != nil {
 		t.Fatalf("Click 文件大小: %v", err)
 	}
+	if err := tt.Click("分辨率"); err != nil {
+		t.Fatalf("Click 分辨率: %v", err)
+	}
 	tt.Frame()
-	if v.similarOpts.UseSize {
-		t.Fatalf("expected UseSize toggled off")
+	if v.similarOpts.UseSize || v.similarOpts.UseResolution {
+		t.Fatalf("expected UseSize and UseResolution toggled off")
 	}
 	sheetTexts = tt.Texts()[slices.Index(tt.Texts(), "相似视频筛选"):]
 	if !slices.Contains(sheetTexts, "compressed.mp4") {
-		t.Fatalf("expected compressed.mp4 when 文件大小 unchecked, got %v", sheetTexts)
+		t.Fatalf("expected compressed.mp4 when 文件大小 & 分辨率 unchecked, got %v", sheetTexts)
 	}
 
-	// Re-enabling 文件大小 narrows back to exact size matches.
+	// Re-enabling 文件大小 and 分辨率 narrows back to exact matches.
 	if err := tt.Click("文件大小"); err != nil {
 		t.Fatalf("Click 文件大小 (re-enable): %v", err)
 	}
+	if err := tt.Click("分辨率"); err != nil {
+		t.Fatalf("Click 分辨率 (re-enable): %v", err)
+	}
 	tt.Frame()
-	if !v.similarOpts.UseSize {
-		t.Fatalf("expected UseSize toggled back on")
+	if !v.similarOpts.UseSize || !v.similarOpts.UseResolution {
+		t.Fatalf("expected UseSize and UseResolution toggled back on")
 	}
 
 	// Previewing copy.mp4 opens the player on that item.

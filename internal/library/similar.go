@@ -11,18 +11,21 @@ type SimilarOptions struct {
 	UseCapturedAt bool
 	UseDuration   bool
 	UseSize       bool
+	UseResolution bool
 }
 
-// DefaultSimilarOptions enables all three similarity dimensions: capture time, duration, and size.
+// DefaultSimilarOptions enables all four similarity dimensions: capture time, duration, size, and resolution.
 func DefaultSimilarOptions() SimilarOptions {
 	return SimilarOptions{
 		UseCapturedAt: true,
 		UseDuration:   true,
 		UseSize:       true,
+		UseResolution: true,
 	}
 }
 
-func (o SimilarOptions) activeCount() int {
+// ActiveCount returns the number of enabled similarity criteria.
+func (o SimilarOptions) ActiveCount() int {
 	n := 0
 	if o.UseCapturedAt {
 		n++
@@ -31,6 +34,9 @@ func (o SimilarOptions) activeCount() int {
 		n++
 	}
 	if o.UseSize {
+		n++
+	}
+	if o.UseResolution {
 		n++
 	}
 	return n
@@ -79,7 +85,7 @@ type pairEval struct {
 // FindSimilarVideos groups videos that appear to be duplicates or transcoded/compressed copies
 // according to opts. Uses anchor-checked clustering to prevent chain drift.
 func FindSimilarVideos(videos []store.Video, opts SimilarOptions) []SimilarGroup {
-	if len(videos) < 2 || opts.activeCount() == 0 {
+	if len(videos) < 2 || opts.ActiveCount() == 0 {
 		return nil
 	}
 
@@ -233,7 +239,7 @@ func FindSimilarVideos(videos []store.Video, opts SimilarOptions) []SimilarGroup
 }
 
 func evaluateSimilarPair(a, b store.Video, opts SimilarOptions) pairEval {
-	active := opts.activeCount()
+	active := opts.ActiveCount()
 	if active == 0 {
 		return pairEval{}
 	}
@@ -241,6 +247,7 @@ func evaluateSimilarPair(a, b store.Video, opts SimilarOptions) pairEval {
 	bothCap := a.CapturedAt > 0 && b.CapturedAt > 0
 	bothDur := a.DurationMS > 0 && b.DurationMS > 0
 	bothSize := a.SizeBytes > 0 && b.SizeBytes > 0
+	bothRes := a.Width > 0 && a.Height > 0 && b.Width > 0 && b.Height > 0
 
 	capDiff := absInt64(a.CapturedAt - b.CapturedAt)
 	durDiff := absInt64(a.DurationMS - b.DurationMS)
@@ -266,6 +273,9 @@ func evaluateSimilarPair(a, b store.Video, opts SimilarOptions) pairEval {
 	sizeExact := bothSize && sizeDiff == 0
 	sizeMatch := bothSize && sizeDiff <= max(64*1024, minSize*5/100)
 
+	// Resolution predicate: exact or swapped (rotation-tolerant) width/height match.
+	resMatch := bothRes && ((a.Width == b.Width && a.Height == b.Height) || (a.Width == b.Height && a.Height == b.Width))
+
 	// Strict conjunction across all enabled criteria.
 	if opts.UseCapturedAt && !capMatch {
 		return pairEval{}
@@ -276,29 +286,11 @@ func evaluateSimilarPair(a, b store.Video, opts SimilarOptions) pairEval {
 	if opts.UseSize && !sizeMatch {
 		return pairEval{}
 	}
+	if opts.UseResolution && !resMatch {
+		return pairEval{}
+	}
 
-	switch active {
-	case 3:
-		if capExact && durExact && sizeExact {
-			return pairEval{MatchHigh, 100, durDiff, sizeDiff, "拍摄时间、时长与大小完全一致"}
-		}
-		return pairEval{MatchHigh, 94, durDiff, sizeDiff, "拍摄时间、时长与大小均符合"}
-	case 2:
-		switch {
-		case opts.UseCapturedAt && opts.UseDuration:
-			if bothSize && !sizeMatch {
-				return pairEval{MatchHigh, 90, durDiff, sizeDiff, "拍摄时间与时长符合（大小不同）"}
-			}
-			return pairEval{MatchHigh, 90, durDiff, sizeDiff, "拍摄时间与时长符合"}
-		case opts.UseDuration && opts.UseSize:
-			if durExact && sizeExact {
-				return pairEval{MatchHigh, 88, durDiff, sizeDiff, "时长与文件大小完全一致"}
-			}
-			return pairEval{MatchHigh, 86, durDiff, sizeDiff, "时长与文件大小符合"}
-		case opts.UseCapturedAt && opts.UseSize:
-			return pairEval{MatchHigh, 84, durDiff, sizeDiff, "拍摄时间与文件大小符合"}
-		}
-	case 1:
+	if active == 1 {
 		switch {
 		case opts.UseCapturedAt:
 			return pairEval{MatchMedium, 60, durDiff, sizeDiff, "拍摄时间相近"}
@@ -309,9 +301,72 @@ func evaluateSimilarPair(a, b store.Video, opts SimilarOptions) pairEval {
 				return pairEval{MatchHigh, 80, durDiff, sizeDiff, "文件大小完全一致"}
 			}
 			return pairEval{MatchMedium, 60, durDiff, sizeDiff, "文件大小相近"}
+		case opts.UseResolution:
+			return pairEval{MatchMedium, 60, durDiff, sizeDiff, "视频分辨率一致"}
+		}
+		return pairEval{}
+	}
+
+	var parts []string
+	allExact := true
+	exactBonus := 0
+	if opts.UseCapturedAt {
+		parts = append(parts, "拍摄时间")
+		if capExact {
+			exactBonus += 2
+		} else {
+			allExact = false
 		}
 	}
-	return pairEval{}
+	if opts.UseDuration {
+		parts = append(parts, "时长")
+		if durExact {
+			exactBonus += 2
+		} else {
+			allExact = false
+		}
+	}
+	if opts.UseSize {
+		parts = append(parts, "大小")
+		if sizeExact {
+			exactBonus += 2
+		} else {
+			allExact = false
+		}
+	}
+	if opts.UseResolution {
+		parts = append(parts, "分辨率")
+		exactBonus++
+	}
+
+	score := min(100, 70+active*6+exactBonus)
+	var suffix string
+	switch {
+	case allExact:
+		suffix = "完全一致"
+	case active >= 3:
+		suffix = "均符合"
+	default:
+		suffix = "符合"
+	}
+	return pairEval{MatchHigh, score, durDiff, sizeDiff, joinCriteria(parts) + suffix}
+}
+
+func joinCriteria(parts []string) string {
+	switch len(parts) {
+	case 0:
+		return ""
+	case 1:
+		return parts[0]
+	case 2:
+		return parts[0] + "与" + parts[1]
+	default:
+		out := parts[0]
+		for i := 1; i < len(parts)-1; i++ {
+			out += "、" + parts[i]
+		}
+		return out + "与" + parts[len(parts)-1]
+	}
 }
 
 // compareKeepPriority returns <0 if a should be kept over b.

@@ -446,7 +446,7 @@ func (s *Service) BackfillMetadata(ctx context.Context, videos []store.Video, sk
 		if v.ContentURI == "" || (skip != nil && skip[v.ContentURI]) {
 			continue
 		}
-		if v.DurationMS == 0 || v.CapturedAt == 0 {
+		if v.DurationMS == 0 || v.CapturedAt == 0 || v.Width == 0 || v.Height == 0 {
 			todo = append(todo, v)
 		}
 	}
@@ -482,7 +482,9 @@ func (s *Service) BackfillMetadata(ctx context.Context, videos []store.Video, sk
 					results <- probeOutcome{uri: v.ContentURI}
 					continue
 				}
-				hasNew := (v.DurationMS == 0 && meta.DurationMS > 0) || (v.CapturedAt == 0 && meta.CapturedAt > 0) || (v.Width == 0 && meta.Width > 0)
+				hasNew := (v.DurationMS == 0 && meta.DurationMS > 0) ||
+					(v.CapturedAt == 0 && meta.CapturedAt > 0) ||
+					((v.Width == 0 || v.Height == 0) && meta.Width > 0 && meta.Height > 0)
 				if hasNew && s.repo != nil {
 					_ = s.repo.UpdateVideoMeta(ctx, v.ContentURI, meta.DurationMS, meta.Width, meta.Height, meta.CapturedAt)
 				}
